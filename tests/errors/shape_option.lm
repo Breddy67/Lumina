@@ -1,0 +1,2 @@
+// expect: Circle has no option 'size'
+loop { draw Circle((1, 2), 3, size=4) }

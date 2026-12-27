@@ -1,0 +1,2 @@
+// expect: draw needs a shape
+loop { draw 5 }

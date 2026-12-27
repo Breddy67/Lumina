@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+# compiler output
+*.c
+!lumina/runtime.c
+!tests/raylib_stub.c
+*.exe
+*.mp4
+*.dll

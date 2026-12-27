@@ -1,653 +1,313 @@
-# lumina/parser.py
-"""Parser for the Lumina language."""
+"""Recursive-descent parser for Lumina.
 
-from typing import List, Tuple, Optional, Union, Callable
+Precedence, lowest first: or, and, not, comparison, + -, * /, unary -, postfix.
+"""
 
-import lumina_ast as ast
-import tokeniser as tok
-from errors import raise_parse_error
+from typing import List, Optional, Tuple
 
+from . import lumina_ast as ast
+from .errors import LuminaError
+from .tokeniser import Token, TokenKind as K
 
-def parse_error_eof(msg: str) -> None:
-    """Raise a parse error for end of input."""
-    raise_parse_error(f"{msg} (end of input)")
-
-
-def parse_error_at_token(t: tok.Token, msg: str) -> None:
-    """Raise a parse error at a specific token."""
-    raise_parse_error(f"Parse error at {t.pos}, token {tok.token_to_str(t.kind)}('{t.text}'): {msg}")
+PRIMITIVE_TYPES = ("Num", "Str", "Bool", "Color", "Vec2", "Vec3")
+COMPARE_OPS = {K.EQ_EQ: ast.BinOp.EQ, K.NOT_EQ: ast.BinOp.NOT_EQ, K.LESS: ast.BinOp.LT,
+               K.GREATER: ast.BinOp.GT, K.LESS_EQ: ast.BinOp.LTEQ, K.GREATER_EQ: ast.BinOp.GTEQ}
+ASSIGN_OPS = {K.EQ: ast.AssignOp.SET, K.PLUS_EQ: ast.AssignOp.PLUS_SET, K.MINUS_EQ: ast.AssignOp.MINUS_SET}
 
 
-def parse_fail(tokens: List[tok.Token], msg: str) -> None:
-    """Raise a parse error."""
-    if tokens:
-        parse_error_at_token(tokens[0], msg)
-    else:
-        parse_error_eof(msg)
+class Parser:
+    def __init__(self, tokens: List[Token]):
+        self.toks = tokens
+        self.i = 0
 
+    # -- helpers ---------------------------------------------------------
+    def peek(self, k: int = 0) -> Token:
+        return self.toks[min(self.i + k, len(self.toks) - 1)]
 
-def check(tokens: List[tok.Token], expected: tok.TokenKind) -> Tuple[tok.Token, List[tok.Token]]:
-    """Check that the next token is of the expected kind."""
-    if not tokens:
-        parse_error_eof(f"Expected {tok.token_to_str(expected)}")
-    if tokens[0].kind != expected:
-        parse_error_at_token(tokens[0], f"Expected token {tok.token_to_str(expected)} but got {tok.token_to_str(tokens[0].kind)}")
-    return tokens[0], tokens[1:]
+    def at(self, *kinds: K) -> bool:
+        return self.peek().kind in kinds
 
+    def advance(self) -> Token:
+        t = self.peek()
+        self.i += 1
+        return t
 
-def is_primitive_type(text: str) -> bool:
-    """Check if a string is a primitive type name."""
-    return text in ["Num", "Str", "Bool", "Color", "Vec2", "Vec3"]
+    def fail(self, msg: str, tok: Optional[Token] = None):
+        t = tok or self.peek()
+        got = "end of input" if t.kind == K.EOF else f"'{t.text}'"
+        raise LuminaError("Parse error", f"{t.pos}: {msg} (got {got})")
 
+    def expect(self, kind: K, what: str) -> Token:
+        if not self.at(kind):
+            self.fail(f"expected {what}")
+        return self.advance()
 
-# Type expression parsing
-def parse_type_expr(tokens: List[tok.Token]) -> Tuple[ast.TypeExpr, List[tok.Token]]:
-    """Parse a type expression."""
-    if not tokens:
-        parse_error_eof("Unexpected end of input while parsing type expression")
+    def accept(self, kind: K) -> bool:
+        if self.at(kind):
+            self.i += 1
+            return True
+        return False
 
-    t = tokens[0]
-    if t.kind == tok.TokenKind.IDENT and is_primitive_type(t.text):
-        base = ast.TPrim(t.text)
-        return parse_type_expr_suffix(base, tokens[1:])
-    elif t.kind == tok.TokenKind.LBRACKET:
-        inner_type, tokens = parse_type_expr(tokens[1:])
-        _, tokens = check(tokens, tok.TokenKind.RBRACKET)
-        return parse_type_expr_suffix(ast.TArray(inner_type), tokens)
-    elif t.kind == tok.TokenKind.LPAREN:
-        types, tokens = parse_tuple_types(tokens[1:])
-        return parse_type_expr_suffix(ast.TTuple(types), tokens)
-    else:
-        parse_error_at_token(t, "Expected type expression (primitive type, array type, or tuple type)")
-
-
-def parse_type_expr_suffix(base_type: ast.TypeExpr, tokens: List[tok.Token]) -> Tuple[ast.TypeExpr, List[tok.Token]]:
-    """Parse suffixes for type expressions."""
-    if tokens and tokens[0].kind == tok.TokenKind.LBRACKET:
-        _, tokens = check(tokens[1:], tok.TokenKind.RBRACKET)
-        return parse_type_expr_suffix(ast.TArray(base_type), tokens)
-    return base_type, tokens
-
-
-def parse_tuple_types(tokens: List[tok.Token]) -> Tuple[List[ast.TypeExpr], List[tok.Token]]:
-    """Parse tuple types."""
-    first, tokens = parse_type_expr(tokens)
-
-    def parse_items(acc: List[ast.TypeExpr], tokens: List[tok.Token]) -> Tuple[List[ast.TypeExpr], List[tok.Token]]:
-        if not tokens:
-            parse_error_eof("Unexpected end while parsing tuple type")
-        if tokens[0].kind == tok.TokenKind.COMMA:
-            item, tokens = parse_type_expr(tokens[1:])
-            return parse_items([item] + acc, tokens)
-        elif tokens[0].kind == tok.TokenKind.RPAREN:
-            return list(reversed([first] + acc)), tokens[1:]
+    # -- types -----------------------------------------------------------
+    def type_expr(self) -> ast.TypeExpr:
+        t = self.peek()
+        if t.kind == K.IDENT and t.text in PRIMITIVE_TYPES:
+            self.advance()
+            base = ast.TPrim(t.text)
+        elif self.accept(K.LBRACKET):
+            base = ast.TArray(self.type_expr())
+            self.expect(K.RBRACKET, "']'")
+        elif self.accept(K.LPAREN):
+            elems = [self.type_expr()]
+            while self.accept(K.COMMA):
+                elems.append(self.type_expr())
+            self.expect(K.RPAREN, "')'")
+            base = ast.TTuple(elems)
         else:
-            parse_fail(tokens, "Expected ',' or ')' in tuple type")
+            self.fail("expected a type (Num, Str, Bool, Color, Vec2, Vec3, [T] or (T, T))")
+        while self.at(K.LBRACKET) and self.peek(1).kind == K.RBRACKET:  # Num[] is the same as [Num]
+            self.i += 2
+            base = ast.TArray(base)
+        return base
 
-    return parse_items([], tokens)
+    # -- expressions -----------------------------------------------------
+    def expr(self) -> ast.Expr:
+        left = self.and_expr()
+        while self.accept(K.OR):
+            left = ast.Binop(ast.BinOp.OR, left, self.and_expr())
+        return left
 
+    def and_expr(self) -> ast.Expr:
+        left = self.not_expr()
+        while self.accept(K.AND):
+            left = ast.Binop(ast.BinOp.AND, left, self.not_expr())
+        return left
 
-# Expression parsing
-def parse_expr(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse an expression."""
-    return parse_logical_expr(tokens)
+    def not_expr(self) -> ast.Expr:
+        if self.accept(K.NOT):
+            return ast.Unop(ast.UnOp.NOT, self.not_expr())
+        return self.compare()
 
+    def compare(self) -> ast.Expr:
+        left = self.additive()
+        while self.peek().kind in COMPARE_OPS:
+            op = COMPARE_OPS[self.advance().kind]
+            left = ast.Binop(op, left, self.additive())
+        return left
 
-def parse_logical_expr(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a logical expression."""
-    left, tokens = parse_compare_expr(tokens)
+    def additive(self) -> ast.Expr:
+        left = self.term()
+        while self.at(K.PLUS, K.MINUS):
+            op = ast.BinOp.ADD if self.advance().kind == K.PLUS else ast.BinOp.SUB
+            left = ast.Binop(op, left, self.term())
+        return left
 
-    def parse_logical(expr: ast.Expr, tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-        if not tokens:
-            return expr, tokens
-        if tokens[0].kind == tok.TokenKind.AND:
-            right, tokens = parse_compare_expr(tokens[1:])
-            return parse_logical(ast.Binop(ast.BinOp.AND, expr, right), tokens)
-        if tokens[0].kind == tok.TokenKind.OR:
-            right, tokens = parse_compare_expr(tokens[1:])
-            return parse_logical(ast.Binop(ast.BinOp.OR, expr, right), tokens)
-        return expr, tokens
+    def term(self) -> ast.Expr:
+        left = self.unary()
+        while self.at(K.STAR, K.SLASH):
+            op = ast.BinOp.MUL if self.advance().kind == K.STAR else ast.BinOp.DIV
+            left = ast.Binop(op, left, self.unary())
+        return left
 
-    return parse_logical(left, tokens)
+    def unary(self) -> ast.Expr:
+        if self.accept(K.MINUS):
+            return ast.Unop(ast.UnOp.NEG, self.unary())
+        return self.postfix(self.primary())
 
+    def suffixes(self) -> List[ast.AccessSuffix]:
+        out: List[ast.AccessSuffix] = []
+        while True:
+            if self.accept(K.DOT):
+                out.append(ast.Field(self.expect(K.IDENT, "a field name after '.'").text))
+            elif self.accept(K.LBRACKET):
+                out.append(ast.Index(self.expr()))
+                self.expect(K.RBRACKET, "']'")
+            else:
+                return out
 
-def parse_compare_expr(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a comparison expression."""
-    left, tokens = parse_math_expr(tokens)
+    def postfix(self, base: ast.Expr) -> ast.Expr:
+        sfx = self.suffixes()
+        return ast.Access(base, sfx) if sfx else base
 
-    def parse_compare(expr: ast.Expr, tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-        if not tokens:
-            return expr, tokens
-        if tokens[0].kind in [tok.TokenKind.EQ_EQ, tok.TokenKind.NOT_EQ,
-                               tok.TokenKind.LESS, tok.TokenKind.GREATER,
-                               tok.TokenKind.LESS_EQ, tok.TokenKind.GREATER_EQ]:
-            op = tokens[0].kind
-            right, tokens = parse_math_expr(tokens[1:])
-            op_map = {
-                tok.TokenKind.EQ_EQ: ast.BinOp.EQ,
-                tok.TokenKind.NOT_EQ: ast.BinOp.NOT_EQ,
-                tok.TokenKind.LESS: ast.BinOp.LT,
-                tok.TokenKind.GREATER: ast.BinOp.GT,
-                tok.TokenKind.LESS_EQ: ast.BinOp.LTEQ,
-                tok.TokenKind.GREATER_EQ: ast.BinOp.GTEQ,
-            }
-            return parse_compare(ast.Binop(op_map[op], expr, right), tokens)
-        return expr, tokens
+    def primary(self) -> ast.Expr:
+        t = self.advance()
+        k = t.kind
+        if k == K.NUMBER:
+            return ast.Num(float(t.text))
+        if k == K.TIME:
+            secs = float(t.text[:-2]) / 1000.0 if t.text.endswith("ms") else float(t.text[:-1])
+            return ast.Time(secs, t.text)
+        if k == K.STRING:
+            return ast.Str(t.text)
+        if k == K.BOOL:
+            return ast.Bool(t.text == "true")
+        if k == K.COLOR:
+            return ast.ColorLiteral(t.text)
+        if k == K.IDENT:
+            if self.at(K.LPAREN):
+                return self.call(t.text, None)
+            # `module.fn(...)` is a qualified call; `name.field` is handled by postfix
+            if self.at(K.DOT) and self.peek(1).kind == K.IDENT and self.peek(2).kind == K.LPAREN:
+                self.advance()
+                fn = self.advance().text
+                return self.call(fn, t.text)
+            return ast.Ident(t.text)
+        if k == K.LPAREN:
+            first = self.expr()
+            if self.accept(K.RPAREN):
+                return first
+            items = [first]
+            while self.accept(K.COMMA):
+                items.append(self.expr())
+            self.expect(K.RPAREN, "',' or ')' in tuple")
+            return ast.Tuple(items)
+        if k == K.LBRACKET:
+            elems = []
+            while not self.at(K.RBRACKET):
+                elems.append(self.expr())
+                if not self.accept(K.COMMA):
+                    break
+            self.expect(K.RBRACKET, "',' or ']' in array")
+            return ast.Array(elems)
+        self.fail("expected an expression", t)
 
-    return parse_compare(left, tokens)
+    def call(self, name: str, module: Optional[str]) -> ast.Call:
+        self.expect(K.LPAREN, "'('")
+        args: List[ast.CallArg] = []
+        seen_named = False
+        while not self.at(K.RPAREN):
+            if self.at(K.IDENT) and self.peek(1).kind == K.EQ:
+                arg_name = self.advance().text
+                self.advance()
+                args.append(ast.NameArg(arg_name, self.expr()))
+                seen_named = True
+            else:
+                if seen_named:
+                    self.fail("positional argument after a named argument")
+                args.append(ast.PosArg(self.expr()))
+            if not self.accept(K.COMMA):
+                break
+        self.expect(K.RPAREN, "',' or ')' in argument list")
+        return ast.Call(name, args, module)
 
+    # -- statements ------------------------------------------------------
+    def block(self) -> List:
+        self.expect(K.LBRACE, "'{'")
+        stmts = []
+        while not self.at(K.RBRACE):
+            if self.at(K.EOF):
+                self.fail("unclosed block, expected '}'")
+            stmts.append(self.statement())
+        self.advance()
+        return stmts
 
-def parse_math_expr(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a mathematical expression."""
-    left, tokens = parse_term(tokens)
-
-    def parse_math(expr: ast.Expr, tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-        if not tokens:
-            return expr, tokens
-        if tokens[0].kind == tok.TokenKind.PLUS:
-            right, tokens = parse_term(tokens[1:])
-            return parse_math(ast.Binop(ast.BinOp.ADD, expr, right), tokens)
-        if tokens[0].kind == tok.TokenKind.MINUS:
-            right, tokens = parse_term(tokens[1:])
-            return parse_math(ast.Binop(ast.BinOp.SUB, expr, right), tokens)
-        return expr, tokens
-
-    return parse_math(left, tokens)
-
-
-def parse_term(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a term."""
-    left, tokens = parse_factor(tokens)
-
-    def parse_terms(expr: ast.Expr, tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-        if not tokens:
-            return expr, tokens
-        if tokens[0].kind == tok.TokenKind.STAR:
-            right, tokens = parse_factor(tokens[1:])
-            return parse_terms(ast.Binop(ast.BinOp.MUL, expr, right), tokens)
-        if tokens[0].kind == tok.TokenKind.SLASH:
-            right, tokens = parse_factor(tokens[1:])
-            return parse_terms(ast.Binop(ast.BinOp.DIV, expr, right), tokens)
-        return expr, tokens
-
-    return parse_terms(left, tokens)
-
-
-def parse_factor(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a factor."""
-    if not tokens:
-        parse_error_eof("Unexpected end of program")
-
-    if tokens[0].kind == tok.TokenKind.MINUS:
-        right, tokens = parse_primary(tokens[1:])
-        return ast.Unop(ast.UnOp.NEG, right), tokens
-    if tokens[0].kind == tok.TokenKind.NOT:
-        right, tokens = parse_primary(tokens[1:])
-        return ast.Unop(ast.UnOp.NOT, right), tokens
-
-    return parse_primary(tokens)
-
-
-def parse_primary(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a primary expression."""
-    if not tokens:
-        parse_error_eof("Unexpected end of program")
-
-    t = tokens[0]
-
-    # Time literal
-    if t.kind == tok.TokenKind.TIME:
-        v = t.value
-        if v.endswith('ms'):
-            return ast.Time(float(v[:-2]), "ms"), tokens[1:]
-        elif v.endswith('s'):
-            return ast.Time(float(v[:-1]), "s"), tokens[1:]
+    def statement(self):
+        t = self.peek()
+        if self.accept(K.LET):
+            name = self.expect(K.IDENT, "a variable name").text
+            ann = self.type_expr() if self.accept(K.COLON) else None
+            self.expect(K.EQ, "'='")
+            node = ast.Let(name, ann, self.expr())
+        elif self.accept(K.DRAW):
+            node = ast.Draw(self.expr())
+        elif self.accept(K.RETURN):
+            node = ast.Return(None if self.at(K.RBRACE) else self.expr())
+        elif self.accept(K.IF):
+            node = self.if_rest()
+        elif self.accept(K.FOR):
+            var = self.expect(K.IDENT, "a loop variable").text
+            self.expect(K.IN, "'in'")
+            iterable = self.expr()
+            node = ast.For(var, iterable, self.block())
         else:
-            parse_error_at_token(t, "invalid time literal")
+            node = self.assignment() or ast.ExprStmt(self.expr())
+        node.line = t.pos.line
+        return node
 
-    # Number literal
-    if t.kind == tok.TokenKind.NUMBER:
-        return ast.Num(float(t.value)), tokens[1:]
+    def if_rest(self) -> ast.If:
+        line = self.toks[self.i - 1].pos.line
+        self.expect(K.LPAREN, "'(' after if")
+        cond = self.expr()
+        self.expect(K.RPAREN, "')'")
+        then_body = self.block()
+        else_body = None
+        if self.accept(K.ELSE):
+            if self.accept(K.IF):
+                nested = self.if_rest()
+                else_body = [nested]
+            else:
+                else_body = self.block()
+        node = ast.If(cond, then_body, else_body)
+        node.line = line
+        return node
 
-    # String literal
-    if t.kind == tok.TokenKind.STRING:
-        return ast.Str(t.value), tokens[1:]
-
-    # Boolean literal
-    if t.kind == tok.TokenKind.BOOL:
-        return ast.Bool(t.value == "true"), tokens[1:]
-
-    # Color literal
-    if t.kind == tok.TokenKind.COLOR:
-        return ast.ColorLiteral(t.value), tokens[1:]
-
-    # Identifier or call or access
-    if t.kind == tok.TokenKind.IDENT:
-        if len(tokens) >= 2 and tokens[1].kind == tok.TokenKind.LPAREN:
-            return parse_call(tokens)
-        elif len(tokens) >= 2 and (tokens[1].kind == tok.TokenKind.LBRACKET or tokens[1].kind == tok.TokenKind.DOT):
-            return parse_access(tokens)
-        else:
-            return ast.Ident(t.text), tokens[1:]
-
-    # Parenthesized expression or tuple
-    if t.kind == tok.TokenKind.LPAREN:
+    def assignment(self) -> Optional[ast.Assign]:
+        """Parse `name(.f|[i])* op expr` if that is what follows; else rewind."""
+        if not self.at(K.IDENT):
+            return None
+        save = self.i
+        name = self.advance().text
         try:
-            tup, tokens = parse_tuple(tokens)
-            return tup, tokens
-        except:
-            expr, tokens = parse_expr(tokens[1:])
-            _, tokens = check(tokens, tok.TokenKind.RPAREN)
-            return expr, tokens
+            sfx = self.suffixes()
+        except LuminaError:
+            self.i = save
+            return None
+        if self.peek().kind in ASSIGN_OPS:
+            op = ASSIGN_OPS[self.advance().kind]
+            return ast.Assign(ast.Accessor(name, sfx), op, self.expr())
+        self.i = save
+        return None
 
-    # Array literal
-    if t.kind == tok.TokenKind.LBRACKET:
-        arr, tokens = parse_array(tokens)
-        return arr, tokens
-
-    parse_error_at_token(t, "Unexpected token in expression")
-
-
-def parse_tuple(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a tuple expression."""
-    _, tokens = check(tokens, tok.TokenKind.LPAREN)
-    first, tokens = parse_expr(tokens)
-    _, tokens = check(tokens, tok.TokenKind.COMMA)
-    second, tokens = parse_expr(tokens)
-
-    def get_items(tokens: List[tok.Token], items: List[ast.Expr]) -> Tuple[List[ast.Expr], List[tok.Token]]:
-        if not tokens:
-            return items, tokens
-        if tokens[0].kind == tok.TokenKind.COMMA:
-            item, tokens = parse_expr(tokens[1:])
-            return get_items(tokens, items + [item])
-        elif tokens[0].kind == tok.TokenKind.RPAREN:
-            return items, tokens[1:]
+    # -- top level -------------------------------------------------------
+    def top_level(self):
+        t = self.peek()
+        if self.accept(K.FN):
+            name = self.expect(K.IDENT, "a function name").text
+            self.expect(K.LPAREN, "'('")
+            params: List[Tuple[str, Optional[ast.TypeExpr]]] = []
+            while not self.at(K.RPAREN):
+                pname = self.expect(K.IDENT, "a parameter name").text
+                params.append((pname, self.type_expr() if self.accept(K.COLON) else None))
+                if not self.accept(K.COMMA):
+                    break
+            self.expect(K.RPAREN, "',' or ')' after parameter")
+            node = ast.FnDecl(name, params, self.block())
+        elif self.accept(K.ON):
+            trigger = self.expr()
+            node = ast.EventBlock(trigger, self.block())
+        elif self.accept(K.EVERY):
+            interval = self.expr()
+            node = ast.TimeBlock(interval, self.block())
+        elif self.accept(K.LOOP):
+            node = ast.LoopBlock(self.block())
         else:
-            parse_fail(tokens, "Unexpected token in tuple")
-
-    items, tokens = get_items(tokens, [])
-    return ast.Tuple(first, second, items), tokens
-
-
-def parse_array(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse an array expression."""
-    _, tokens = check(tokens, tok.TokenKind.LBRACKET)
-
-    def get_items(tokens: List[tok.Token], items: List[ast.Expr]) -> Tuple[List[ast.Expr], List[tok.Token]]:
-        if not tokens:
-            return items, tokens
-        if tokens[0].kind == tok.TokenKind.RBRACKET:
-            return items, tokens[1:]
-        item, tokens = parse_expr(tokens)
-        if tokens and tokens[0].kind == tok.TokenKind.COMMA:
-            tokens = tokens[1:]
-        return get_items(tokens, items + [item])
-
-    items, tokens = get_items(tokens, [])
-    return ast.Array(items), tokens
-
-
-def parse_call(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse a function call."""
-    if not tokens or tokens[0].kind != tok.TokenKind.IDENT:
-        parse_fail(tokens, "Expected function name")
-
-    name = tokens[0].text
-    _, tokens = check(tokens[1:], tok.TokenKind.LPAREN)
-
-    def parse_arg(tokens: List[tok.Token]) -> Tuple[ast.CallArg, List[tok.Token]]:
-        if len(tokens) >= 2 and tokens[0].kind == tok.TokenKind.IDENT and tokens[1].kind == tok.TokenKind.EQ:
-            arg_name = tokens[0].text
-            expr, tokens = parse_expr(tokens[2:])
-            return ast.NameArg(arg_name, expr), tokens
-        else:
-            expr, tokens = parse_expr(tokens)
-            return ast.PosArg(expr), tokens
-
-    def parse_args(acc: List[ast.CallArg], tokens: List[tok.Token]) -> Tuple[List[ast.CallArg], List[tok.Token]]:
-        if not tokens:
-            parse_error_eof("Unclosed function call")
-        if tokens[0].kind == tok.TokenKind.RPAREN:
-            return list(reversed(acc)), tokens[1:]
-        arg, tokens = parse_arg(tokens)
-        if tokens and tokens[0].kind == tok.TokenKind.COMMA:
-            return parse_args([arg] + acc, tokens[1:])
-        elif tokens and tokens[0].kind == tok.TokenKind.RPAREN:
-            return list(reversed([arg] + acc)), tokens[1:]
-        else:
-            parse_fail(tokens, "Expected ',' or ')' in argument list")
-
-    if tokens and tokens[0].kind == tok.TokenKind.RPAREN:
-        return ast.Call(name, []), tokens[1:]
-
-    args, tokens = parse_args([], tokens)
-    return ast.Call(name, args), tokens
-
-
-def parse_access(tokens: List[tok.Token]) -> Tuple[ast.Expr, List[tok.Token]]:
-    """Parse an access expression."""
-    if not tokens or tokens[0].kind != tok.TokenKind.IDENT:
-        parse_fail(tokens, "Expected identifier for accessor")
-
-    name = tokens[0].text
-    base = ast.Ident(name)
-    tokens = tokens[1:]
-
-    def parse_suffixes(acc: List[ast.AccessSuffix], tokens: List[tok.Token]) -> Tuple[List[ast.AccessSuffix], List[tok.Token]]:
-        if not tokens:
-            return list(reversed(acc)), tokens
-        if tokens[0].kind == tok.TokenKind.DOT:
-            if len(tokens) < 2 or tokens[1].kind != tok.TokenKind.IDENT:
-                parse_fail(tokens, "Expected field name after '.'")
-            return parse_suffixes([ast.Field(tokens[1].text)] + acc, tokens[2:])
-        if tokens[0].kind == tok.TokenKind.LBRACKET:
-            index_expr, tokens = parse_expr(tokens[1:])
-            if not tokens or tokens[0].kind != tok.TokenKind.RBRACKET:
-                parse_fail(tokens, "Expected ']'")
-            return parse_suffixes([ast.Index(index_expr)] + acc, tokens[1:])
-        return list(reversed(acc)), tokens
-
-    suffixes, tokens = parse_suffixes([], tokens)
-    if not suffixes:
-        return base, tokens
-    return ast.Access(base, suffixes), tokens
-
-
-def parse_ident_access(tokens: List[tok.Token]) -> Tuple[ast.Accessor, List[tok.Token]]:
-    """Parse an identifier access for assignment."""
-    if not tokens or tokens[0].kind != tok.TokenKind.IDENT:
-        parse_fail(tokens, "Expected identifier for accessor")
-
-    name = tokens[0].text
-    tokens = tokens[1:]
-
-    def parse_suffixes(acc: List[ast.AccessSuffix], tokens: List[tok.Token]) -> Tuple[List[ast.AccessSuffix], List[tok.Token]]:
-        if not tokens:
-            return list(reversed(acc)), tokens
-        if tokens[0].kind == tok.TokenKind.DOT:
-            if len(tokens) < 2 or tokens[1].kind != tok.TokenKind.IDENT:
-                parse_fail(tokens, "Expected field name after '.'")
-            return parse_suffixes([ast.Field(tokens[1].text)] + acc, tokens[2:])
-        if tokens[0].kind == tok.TokenKind.LBRACKET:
-            index_expr, tokens = parse_expr(tokens[1:])
-            if not tokens or tokens[0].kind != tok.TokenKind.RBRACKET:
-                parse_fail(tokens, "Expected ']'")
-            return parse_suffixes([ast.Index(index_expr)] + acc, tokens[1:])
-        return list(reversed(acc)), tokens
-
-    suffixes, tokens = parse_suffixes([], tokens)
-    return ast.Accessor(name, suffixes), tokens
-
-
-# Statement parsing
-def parse_statement(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse a statement."""
-    if not tokens:
-        parse_error_eof("Unexpected end of program")
-
-    if tokens[0].kind == tok.TokenKind.LET:
-        return parse_let(tokens)
-    if tokens[0].kind == tok.TokenKind.DRAW:
-        return parse_draw(tokens)
-    if tokens[0].kind == tok.TokenKind.RETURN:
-        return parse_return(tokens)
-    if tokens[0].kind == tok.TokenKind.IF:
-        return parse_if(tokens)
-    if tokens[0].kind == tok.TokenKind.FOR:
-        return parse_for(tokens)
-
-    # Check if it's an assignment - look for identifier followed by =, +=, or -=
-    if len(tokens) >= 2 and tokens[0].kind == tok.TokenKind.IDENT:
-        # Check if the next token is an assignment operator
-        if tokens[1].kind in [tok.TokenKind.EQ, tok.TokenKind.PLUS_EQ, tok.TokenKind.MINUS_EQ]:
-            # It's an assignment - parse it as one
-            return parse_assignment(tokens)
-
-    # Otherwise, parse as an expression statement
-    expr, tokens = parse_expr(tokens)
-    return ast.ExprStmt(expr), tokens
-
-def parse_assignment(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse an assignment statement."""
-    lhs, tokens = parse_ident_access(tokens)
-    if not tokens:
-        parse_fail(tokens, "Expected assignment operator")
-
-    if tokens[0].kind == tok.TokenKind.EQ:
-        rhs, tokens = parse_expr(tokens[1:])
-        return ast.Assign(lhs, ast.AssignOp.SET, rhs), tokens
-    elif tokens[0].kind == tok.TokenKind.PLUS_EQ:
-        rhs, tokens = parse_expr(tokens[1:])
-        return ast.Assign(lhs, ast.AssignOp.PLUS_SET, rhs), tokens
-    elif tokens[0].kind == tok.TokenKind.MINUS_EQ:
-        rhs, tokens = parse_expr(tokens[1:])
-        return ast.Assign(lhs, ast.AssignOp.MINUS_SET, rhs), tokens
-    else:
-        parse_fail(tokens, "Expected assignment operator")
-
-
-def parse_let(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse a let binding."""
-    _, tokens = check(tokens, tok.TokenKind.LET)
-    name_token, tokens = check(tokens, tok.TokenKind.IDENT)
-
-    # Optional type annotation
-    if tokens and tokens[0].kind == tok.TokenKind.COLON:
-        typ, tokens = parse_type_expr(tokens[1:])
-        type_annotation = typ
-    else:
-        type_annotation = None
-
-    _, tokens = check(tokens, tok.TokenKind.EQ)
-    expr, tokens = parse_expr(tokens)
-
-    return ast.Let(name_token.text, type_annotation, expr), tokens
-
-
-def parse_return(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse a return statement."""
-    _, tokens = check(tokens, tok.TokenKind.RETURN)
-    expr, tokens = parse_expr(tokens)
-    return ast.Return(expr), tokens
-
-
-def parse_draw(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse a draw statement."""
-    _, tokens = check(tokens, tok.TokenKind.DRAW)
-    expr, tokens = parse_expr(tokens)
-    return ast.Draw(expr), tokens
-
-
-def parse_block(tokens: List[tok.Token]) -> Tuple[List[ast.Stmt], List[tok.Token]]:
-    """Parse a block."""
-    _, tokens = check(tokens, tok.TokenKind.LBRACE)
-
-    def get_items(tokens: List[tok.Token], acc: List[ast.Stmt]) -> Tuple[List[ast.Stmt], List[tok.Token]]:
-        if not tokens:
-            parse_fail(tokens, "Unclosed block: expected '}'")
-        if tokens[0].kind == tok.TokenKind.RBRACE:
-            return list(reversed(acc)), tokens[1:]
-        stmt, tokens = parse_statement(tokens)
-        return get_items(tokens, [stmt] + acc)
-
-    return get_items(tokens, [])
-
-
-# Top-level parsing
-def parse_fn(tokens: List[tok.Token]) -> Tuple[ast.TopLevel, List[tok.Token]]:
-    """Parse a function declaration."""
-    _, tokens = check(tokens, tok.TokenKind.FN)
-    name_token, tokens = check(tokens, tok.TokenKind.IDENT)
-    _, tokens = check(tokens, tok.TokenKind.LPAREN)
-
-    def get_params(tokens: List[tok.Token], acc: List[Tuple[str, Optional[ast.TypeExpr]]]) -> Tuple[List[Tuple[str, Optional[ast.TypeExpr]]], List[tok.Token]]:
-        if not tokens:
-            parse_fail(tokens, "Expected parameter or ')'")
-        if tokens[0].kind == tok.TokenKind.RPAREN:
-            return list(reversed(acc)), tokens[1:]
-        if tokens[0].kind != tok.TokenKind.IDENT:
-            parse_fail(tokens, "Expected parameter name")
-
-        param = tokens[0].text
-        tokens = tokens[1:]
-
-        # Optional type annotation
-        if tokens and tokens[0].kind == tok.TokenKind.COLON:
-            typ, tokens = parse_type_expr(tokens[1:])
-            type_annotation = typ
-        else:
-            type_annotation = None
-
-        if tokens and tokens[0].kind == tok.TokenKind.COMMA:
-            return get_params(tokens[1:], [(param, type_annotation)] + acc)
-        elif tokens and tokens[0].kind == tok.TokenKind.RPAREN:
-            return list(reversed([(param, type_annotation)] + acc)), tokens[1:]
-        else:
-            parse_fail(tokens, "Expected ',' or ')' after parameter")
-
-    if tokens and tokens[0].kind == tok.TokenKind.RPAREN:
-        params = []
-        tokens = tokens[1:]
-    else:
-        params, tokens = get_params(tokens, [])
-
-    block, tokens = parse_block(tokens)
-    return ast.FnDecl(name_token.text, params, block), tokens
-
-
-def parse_loop(tokens: List[tok.Token]) -> Tuple[ast.TopLevel, List[tok.Token]]:
-    """Parse a loop block."""
-    _, tokens = check(tokens, tok.TokenKind.LOOP)
-    block, tokens = parse_block(tokens)
-    return ast.LoopBlock(block), tokens
-
-
-def parse_event_block(tokens: List[tok.Token]) -> Tuple[ast.TopLevel, List[tok.Token]]:
-    """Parse an event block."""
-    _, tokens = check(tokens, tok.TokenKind.ON)
-    expr, tokens = parse_expr(tokens)
-    block, tokens = parse_block(tokens)
-    return ast.EventBlock(expr, block), tokens
-
-
-def parse_time_block(tokens: List[tok.Token]) -> Tuple[ast.TopLevel, List[tok.Token]]:
-    """Parse a time block."""
-    _, tokens = check(tokens, tok.TokenKind.EVERY)
-    expr, tokens = parse_expr(tokens)
-    block, tokens = parse_block(tokens)
-    return ast.TimeBlock(expr, block), tokens
-
-
-def parse_if(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse an if statement."""
-    _, tokens = check(tokens, tok.TokenKind.IF)
-    _, tokens = check(tokens, tok.TokenKind.LPAREN)
-    cond, tokens = parse_expr(tokens)
-    _, tokens = check(tokens, tok.TokenKind.RPAREN)
-    then_body, tokens = parse_block(tokens)
-
-    # Check for else or elif
-    if tokens and tokens[0].kind == tok.TokenKind.ELSE:
-        if len(tokens) >= 2 and tokens[1].kind == tok.TokenKind.IF:
-            # elif
-            elif_stmt, tokens = parse_if(tokens[1:])
-            return ast.If(cond, then_body, [elif_stmt]), tokens
-        else:
-            else_body, tokens = parse_block(tokens[1:])
-            return ast.If(cond, then_body, else_body), tokens
-
-    return ast.If(cond, then_body, None), tokens
-
-
-def parse_for(tokens: List[tok.Token]) -> Tuple[ast.Stmt, List[tok.Token]]:
-    """Parse a for loop."""
-    _, tokens = check(tokens, tok.TokenKind.FOR)
-    name_token, tokens = check(tokens, tok.TokenKind.IDENT)
-    _, tokens = check(tokens, tok.TokenKind.IN)
-    expr, tokens = parse_expr(tokens)
-    block, tokens = parse_block(tokens)
-    return ast.For(name_token.text, expr, block), tokens
-
-
-def parse_top_level(tokens: List[tok.Token]) -> Tuple[ast.TopLevel, List[tok.Token]]:
-    """Parse a top-level declaration."""
-    if not tokens:
-        parse_error_eof("Unexpected end of program")
-
-    if tokens[0].kind == tok.TokenKind.FN:
-        return parse_fn(tokens)
-    if tokens[0].kind == tok.TokenKind.ON:
-        return parse_event_block(tokens)
-    if tokens[0].kind == tok.TokenKind.EVERY:
-        return parse_time_block(tokens)
-    if tokens[0].kind == tok.TokenKind.LOOP:
-        return parse_loop(tokens)
-
-    stmt, tokens = parse_statement(tokens)
-    return stmt, tokens
-
-
-# Program parsing
-def parse_program(tokens: List[tok.Token]) -> Tuple[ast.Program, List[tok.Token]]:
-    """Parse a complete program."""
-    def get_imports(tokens: List[tok.Token], acc: List[ast.Import]) -> Tuple[List[ast.Import], List[tok.Token]]:
-        if tokens and tokens[0].kind == tok.TokenKind.IMPORT:
-            imp, tokens = parse_import(tokens)
-            return get_imports(tokens, [imp] + acc)
-        return list(reversed(acc)), tokens
-
-    imports, tokens = get_imports(tokens, [])
-
-    # Parse config block
-    if tokens and tokens[0].kind == tok.TokenKind.CONFIG:
-        config, tokens = parse_config_block(tokens)
-    else:
+            return self.statement()
+        node.line = t.pos.line
+        return node
+
+    def program(self) -> ast.Program:
+        imports = []
+        while self.at(K.IMPORT):
+            line = self.advance().pos.line
+            name = self.expect(K.IDENT, "a module name").text
+            self.expect(K.FROM, "'from'")
+            imp = ast.Import(name, self.expect(K.STRING, "a file path string").text)
+            imp.line = line
+            imports.append(imp)
         config = []
-
-    def get_items(tokens: List[tok.Token], acc: List[ast.TopLevel]) -> Tuple[List[ast.TopLevel], List[tok.Token]]:
-        if not tokens:
-            return list(reversed(acc)), tokens
-        item, tokens = parse_top_level(tokens)
-        return get_items(tokens, [item] + acc)
-
-    items, tokens = get_items(tokens, [])
-    return ast.Program(imports, config, items), tokens
-
-
-def parse_import(tokens: List[tok.Token]) -> Tuple[ast.Import, List[tok.Token]]:
-    """Parse an import declaration."""
-    _, tokens = check(tokens, tok.TokenKind.IMPORT)
-    name_token, tokens = check(tokens, tok.TokenKind.IDENT)
-    _, tokens = check(tokens, tok.TokenKind.FROM)
-    from_token, tokens = check(tokens, tok.TokenKind.STRING)
-    return ast.Import(name_token.text, from_token.value), tokens
+        if self.accept(K.CONFIG):
+            self.expect(K.LBRACE, "'{' after config")
+            while not self.accept(K.RBRACE):
+                key = self.expect(K.IDENT, "a config key or '}'")
+                self.expect(K.EQ, "'='")
+                config.append((key.text, self.expr()))
+        items = []
+        while not self.at(K.EOF):
+            if self.at(K.CONFIG, K.IMPORT):
+                self.fail("config and import must come at the top of the file")
+            items.append(self.top_level())
+        return ast.Program(imports, config, items)
 
 
-def parse_config_block(tokens: List[tok.Token]) -> Tuple[List[Tuple[str, ast.Expr]], List[tok.Token]]:
-    """Parse a config block."""
-    _, tokens = check(tokens, tok.TokenKind.CONFIG)
-    _, tokens = check(tokens, tok.TokenKind.LBRACE)
-
-    def get_items(tokens: List[tok.Token], acc: List[Tuple[str, ast.Expr]]) -> Tuple[List[Tuple[str, ast.Expr]], List[tok.Token]]:
-        if tokens and tokens[0].kind == tok.TokenKind.RBRACE:
-            return list(reversed(acc)), tokens[1:]
-        key_token, tokens = check(tokens, tok.TokenKind.IDENT)
-        _, tokens = check(tokens, tok.TokenKind.EQ)
-        value, tokens = parse_expr(tokens)
-        return get_items(tokens, [(key_token.text, value)] + acc)
-
-    return get_items(tokens, [])
-
-
-def parse(tokens: List[tok.Token]) -> ast.Program:
-    """Parse tokens into a program."""
-    # Filter out NEWLINE tokens
-    tokens = [t for t in tokens if t.kind != tok.TokenKind.NEWLINE]
-
-    prog, remaining = parse_program(tokens)
-
-    if remaining:
-        raise_parse_error(f"Unexpected token at end of program: {tok.print_token(remaining[0])}")
-
-    return prog
+def parse(tokens: List[Token]) -> ast.Program:
+    return Parser(tokens).program()

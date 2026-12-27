@@ -1,0 +1,2 @@
+// expect: function 'distance' conflicts with a built-in
+fn distance(a: Vec2, b: Vec2) { return 0 }

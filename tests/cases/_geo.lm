@@ -1,0 +1,8 @@
+let unit = 10
+let name = "geo"
+fn scale(v: Vec2) {
+  return v * unit
+}
+fn grow() {
+  unit += 1
+}

@@ -1,0 +1,24 @@
+// push, indexing, str() and string variables
+let xs: [Num] = []
+let pts = [(0, 0)]
+let title = "start"
+let score = 0
+
+push(xs, 5)
+push(xs, 6)
+push(pts, (1, 1))
+xs[0] = xs[1] * 2
+pts[1].y = 9
+print(xs, pts, xs[0], pts[1])
+
+loop {
+  score += 1
+  title = str(score)
+  let tmp = [score, score * 2]
+  let msg = str(score * 10)
+  draw Text(msg, (0, 0))
+  print(title, tmp, title == "2", msg != title)
+  for y in range(0, 2) {
+    push(xs, y)
+  }
+}

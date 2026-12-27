@@ -1,15 +1,21 @@
-# lumina/checker.py
-"""Type checker for the Lumina language."""
+"""Scoped type checker.
 
-from typing import List, Optional, Tuple, Dict, Any, Set
+Besides reporting diagnostics it annotates the AST for codegen: every
+expression gets `.ty`, every resolved name gets `.binding` (which carries the
+C name), and calls get `.arg_types`.
+"""
+
+import os
 from dataclasses import dataclass, field
-from collections import defaultdict
+from typing import Dict, List, Optional, Tuple
 
-import lumina_ast as ast
-import lumina_types
-import predefined
-from lumina_types import Typ, TNum, TBool, TStr, TColor, TTime, TTuple, TArray, TStruct, TFn, TVoid, TAny, TShape, pp_typ
-from errors import raise_type_error
+from . import lumina_ast as ast
+from . import parser as lparser
+from . import tokeniser
+from .errors import LuminaError
+from .lumina_types import (ANY, ARRAY_ELEMS, BOOL, COLOR, NUM, STR, TEXTURE, VOID,
+                           TAny, TArray, TNum, TVec, Typ, compatible)
+from .predefined import BUILTINS, KEY_NAMES, SHAPES, VARIABLES
 
 
 class Severity:
@@ -23,753 +29,700 @@ class Diagnostic:
     message: str
     context: str
 
-
-def error_diag(ctx: str, msg: str) -> Diagnostic:
-    return Diagnostic(Severity.ERROR, msg, ctx)
-
-
-def warn_diag(ctx: str, msg: str) -> Diagnostic:
-    return Diagnostic(Severity.WARNING, msg, ctx)
-
-
-def pp_diagnostic(d: Diagnostic) -> str:
-    sev = "ERROR" if d.severity == Severity.ERROR else "WARNING"
-    return f"[{sev}] {d.context} — {d.message}"
+    def pp(self) -> str:
+        return f"[{'ERROR' if self.severity == Severity.ERROR else 'WARNING'}] {self.context} — {self.message}"
 
 
 @dataclass
 class Binding:
+    kind: str            # var | param | loopvar | fn | module
     typ: Typ
+    cname: str
+    line: int = 0
     used: bool = False
+    params: List[Tuple[str, Typ]] = field(default_factory=list)  # fn only
+    ret: Optional[Typ] = None                                    # fn only, None = not inferred yet
+    members: Dict[str, "Binding"] = field(default_factory=dict)  # module only
 
 
-class Env:
-    """Type environment with scopes."""
+@dataclass
+class FnInfo:
+    binding: Binding
+    decl: ast.FnDecl
+    unit: str  # module name, "" for the main file
+
+
+@dataclass
+class Config:
+    width: int = 800
+    height: int = 600
+    fps: int = 60
+    title: str = "Lumina"
+    mode: str = "interactive"
+    duration: Optional[float] = None
+    background: str = "#0f0f19"
+
+
+@dataclass
+class Checked:
+    """What codegen needs: config, functions, and top-level code per unit in run order."""
+    config: Config
+    fns: List[FnInfo]
+    units: List[Tuple[str, ast.Program]]
+    globals: List[Binding]
+
+
+VEC_FIELDS = {"x": 0, "y": 1, "z": 2}
+PRINTABLE = (TNum, TVec, TArray)
+
+
+def type_of_annotation(te: ast.TypeExpr) -> Typ:
+    if isinstance(te, ast.TPrim):
+        return {"Num": NUM, "Str": STR, "Bool": BOOL, "Color": COLOR, "Vec2": TVec(2), "Vec3": TVec(3)}[te.name]
+    if isinstance(te, ast.TTuple):
+        if len(te.elements) in (2, 3) and all(type_of_annotation(e) == NUM for e in te.elements):
+            return TVec(len(te.elements))
+        raise LuminaError("Type error", "tuple types must be (Num, Num) or (Num, Num, Num)")
+    elem = type_of_annotation(te.element)
+    if elem not in ARRAY_ELEMS:
+        raise LuminaError("Type error", f"arrays can hold Num, Vec2 or Vec3, not {elem}")
+    return TArray(elem)
+
+
+class Checker:
     def __init__(self):
-        self.scopes: List[Dict[str, Binding]] = [{}]
+        self.diags: List[Diagnostic] = []
+        self.scopes: List[Dict[str, Binding]] = []
+        self.fns: List[FnInfo] = []
+        self.globals: List[Binding] = []
+        self.ctx = "top level"
+        self.line = 0
+        self.file = ""
+        self.fn: Optional[Binding] = None
+        self.quiet = False          # True while inferring return types
+        self.top_let = False        # True while checking the value of a top-level let
+        self.names_seen: Dict[str, int] = {}
+        self.global_cnames = set()
 
-    def push_scope(self) -> 'Env':
-        self.scopes.insert(0, {})
-        return self
+    # -- diagnostics -----------------------------------------------------
+    def where(self) -> str:
+        loc = f"{self.file} line {self.line}" if self.file else f"line {self.line}"
+        return f"{loc}, {self.ctx}"
 
-    def pop_scope(self) -> None:
-        if len(self.scopes) > 1:
-            self.scopes.pop(0)
+    def error(self, msg: str):
+        if not self.quiet:
+            self.diags.append(Diagnostic(Severity.ERROR, msg, self.where()))
 
+    def warn(self, msg: str, line: Optional[int] = None):
+        if not self.quiet:
+            saved, self.line = self.line, line or self.line
+            self.diags.append(Diagnostic(Severity.WARNING, msg, self.where()))
+            self.line = saved
+
+    # -- scopes ----------------------------------------------------------
     def lookup(self, name: str) -> Optional[Binding]:
-        for scope in self.scopes:
+        for scope in reversed(self.scopes):
             if name in scope:
                 return scope[name]
         return None
 
-    def lookup_local(self, name: str) -> Optional[Binding]:
-        if self.scopes:
-            return self.scopes[0].get(name)
-        return None
+    def push(self):
+        self.scopes.append({})
 
-    def lookup_outer(self, name: str) -> Optional[Binding]:
-        if len(self.scopes) >= 2:
-            for scope in self.scopes[1:]:
-                if name in scope:
-                    return scope[name]
-        return None
+    def pop(self):
+        for name, b in self.scopes.pop().items():
+            if b.kind == "var" and not b.used:
+                self.warn(f"variable '{name}' is defined but never used", b.line)
 
-    def define(self, name: str, typ: Typ) -> bool:
-        if self.scopes:
-            if name in self.scopes[0]:
-                return True  # Duplicate
-            self.scopes[0][name] = Binding(typ)
-            return False
-        return False
-
-    def mark_used(self, name: str) -> bool:
-        b = self.lookup(name)
-        if b:
-            b.used = True
-            return True
-        return False
-
-    def unused_in_scope(self) -> List[str]:
-        if self.scopes:
-            return [name for name, b in self.scopes[0].items() if not b.used]
-        return []
-
-
-@dataclass
-class CheckerState:
-    diags: List[Diagnostic] = field(default_factory=list)
-    in_function: bool = False
-    in_loop_or_event: bool = False
-    context: str = "top level"
-
-    def emit(self, d: Diagnostic) -> None:
-        self.diags.append(d)
-
-    def error(self, msg: str) -> None:
-        self.emit(error_diag(self.context, msg))
-
-    def warn(self, msg: str) -> None:
-        self.emit(warn_diag(self.context, msg))
-
-
-# Type compatibility functions
-def types_compatible(a: Typ, b: Typ) -> bool:
-    """Check if two types are compatible."""
-    if isinstance(a, TAny) or isinstance(b, TAny):
-        return True
-    if isinstance(a, TTuple) and isinstance(b, TTuple):
-        if len(a.elements) != len(b.elements):
-            return False
-        return all(types_compatible(x, y) for x, y in zip(a.elements, b.elements))
-    if isinstance(a, TArray) and isinstance(b, TArray):
-        return types_compatible(a.element_type, b.element_type)
-    if isinstance(a, TStruct) and isinstance(b, TStruct):
-        if a.name != b.name:
-            return False
-        if len(a.fields) != len(b.fields):
-            return False
-        a_fields = {name: typ for name, typ in a.fields}
-        b_fields = {name: typ for name, typ in b.fields}
-        for name, typ in a_fields.items():
-            if name not in b_fields:
-                return False
-            if not types_compatible(typ, b_fields[name]):
-                return False
-        return True
-    return type(a) is type(b) and a == b
-
-
-def join_types(a: Typ, b: Typ) -> Typ:
-    """Join two types."""
-    if types_compatible(a, b):
-        if isinstance(a, TAny):
-            return b
-        if isinstance(b, TAny):
-            return a
-        return a
-    return TAny()
-
-
-def additive_result(a: Typ, b: Typ) -> Optional[Typ]:
-    """Get the result type of an additive operation."""
-    if isinstance(a, TNum) and isinstance(b, TNum):
-        return TNum()
-    if isinstance(a, TTuple) and isinstance(b, TTuple):
-        if len(a.elements) == len(b.elements):
-            results = []
-            for x, y in zip(a.elements, b.elements):
-                r = additive_result(x, y)
-                if r is None:
-                    return None
-                results.append(r)
-            return TTuple(results)
-    if isinstance(a, TAny) and isinstance(b, TNum):
-        return TNum()
-    if isinstance(a, TNum) and isinstance(b, TAny):
-        return TNum()
-    if isinstance(a, TAny) and isinstance(b, TTuple):
+    def define(self, name: str, kind: str, typ: Typ, prefix: str = "", is_global: bool = False) -> Binding:
+        if name in BUILTINS or name in VARIABLES or name in SHAPES:
+            self.error(f"'{name}' is a built-in name and can't be redefined")
+        elif name in self.scopes[-1]:
+            self.error(f"'{name}' is already defined in this scope")
+        elif kind == "var" and self.lookup(name) is not None and self.lookup(name).kind != "fn":
+            self.warn(f"variable '{name}' shadows an existing binding")
+        cname = f"lm_{prefix}{name}"
+        if is_global:
+            self.global_cnames.add(cname)
+        else:  # locals get unique C names (per C function) so `let x = x + 1` reads the outer x
+            k = self.names_seen.get(cname, 1 if cname in self.global_cnames else 0) + 1
+            self.names_seen[cname] = k
+            if k > 1:
+                cname = f"{cname}_{k}"
+        b = Binding(kind, typ, cname, self.line)
+        self.scopes[-1][name] = b
         return b
-    if isinstance(a, TTuple) and isinstance(b, TAny):
-        return a
-    if isinstance(a, TAny) and isinstance(b, TAny):
-        return TAny()
-    return None
 
-
-def tuple_field_type(field: str, elements: List[Typ]) -> Optional[Typ]:
-    """Get the type of a tuple field."""
-    idx = {"x": 0, "y": 1, "z": 2, "w": 3}.get(field)
-    if idx is not None and idx < len(elements):
-        return elements[idx]
-    return None
-
-
-def tuple_index_type(idx_expr: ast.Expr, elements: List[Typ]) -> Optional[Typ]:
-    """Get the type of a tuple index."""
-    if isinstance(idx_expr, ast.Num) and idx_expr.value.is_integer():
-        i = int(idx_expr.value)
-        if 0 <= i < len(elements):
-            return elements[i]
-        return None
-    # Non-constant index: return join of all element types
-    return join_types(TAny(), TAny())
-
-
-# Built-in functions
-builtin_functions: List[Tuple[str, Typ]] = [(name, TFn(arity) if arity is not None else TAny())
-                                             for name, arity in predefined.builtin_arities()]
-
-
-def check_config_expr(env: Env, st: CheckerState, expr: ast.Expr) -> Typ:
-    """Check a config expression."""
-    if isinstance(expr, ast.Ident):
-        return TAny()
-    return check_expr(env, st, expr)
-
-
-def type_expr_to_typ(te: ast.TypeExpr) -> Typ:
-    """Convert a type expression to a type."""
-    if isinstance(te, ast.TPrim):
-        mapping = {
-            "Num": TNum(),
-            "Str": TStr(),
-            "Bool": TBool(),
-            "Color": TColor(),
-            "Vec2": TTuple([TNum(), TNum()]),
-            "Vec3": TTuple([TNum(), TNum(), TNum()]),
-        }
-        if te.name in mapping:
-            return mapping[te.name]
-        raise_type_error(f"Unknown primitive type '{te.name}'")
-    elif isinstance(te, ast.TArray):
-        return TArray(type_expr_to_typ(te.element))
-    elif isinstance(te, ast.TTuple):
-        return TTuple([type_expr_to_typ(e) for e in te.elements])
-    return TAny()
-
-
-def is_predefined(name: str) -> bool:
-    """Check if a name is predefined."""
-    return any(e.name == name for e in predefined.functions()) or any(v.vname == name for v in predefined.vars())
-
-
-# Expression checker
-def check_expr(env: Env, st: CheckerState, expr: ast.Expr) -> Typ:
-    """Check an expression and return its type."""
-    if isinstance(expr, ast.Num):
-        return TNum()
-    elif isinstance(expr, ast.Str):
-        return TStr()
-    elif isinstance(expr, ast.Bool):
-        return TBool()
-    elif isinstance(expr, ast.ColorLiteral):
-        return TColor()
-    elif isinstance(expr, ast.Time):
-        return TTime()
-    elif isinstance(expr, ast.Ident):
-        b = env.lookup(expr.name)
-        if b:
-            env.mark_used(expr.name)
-            return b.typ
-        var_t = predefined.var_type(expr.name)
-        if var_t is not None:
-            return var_t
-        st.error(f"undefined variable '{expr.name}'")
-        return TAny()
-    elif isinstance(expr, ast.Tuple):
-        elems = [check_expr(env, st, expr.first),
-                 check_expr(env, st, expr.second)]
-        elems.extend(check_expr(env, st, e) for e in expr.rest)
-        return TTuple(elems)
-    elif isinstance(expr, ast.Array):
-        elem_typ = TAny()
-        for e in expr.elements:
-            elem_typ = join_types(elem_typ, check_expr(env, st, e))
-        return TArray(elem_typ)
-    elif isinstance(expr, ast.Unop):
-        if expr.op == ast.UnOp.NEG:
-            t = check_expr(env, st, expr.expr)
-            if not types_compatible(t, TNum()):
-                st.error(f"unary '-' requires a numeric operand, got {pp_typ(t)}")
-            return TNum()
-        elif expr.op == ast.UnOp.NOT:
-            t = check_expr(env, st, expr.expr)
-            if not types_compatible(t, TBool()):
-                st.error(f"unary '!' requires a bool operand, got {pp_typ(t)}")
-            return TBool()
-    elif isinstance(expr, ast.Binop):
-        return check_binop(env, st, expr.op, expr.left, expr.right)
-    elif isinstance(expr, ast.Call):
-        env.mark_used(expr.name)
-
-        pos_args = [arg.expr for arg in expr.args if isinstance(arg, ast.PosArg)]
-        named_args = [(arg.name, arg.expr) for arg in expr.args if isinstance(arg, ast.NameArg)]
-
-        # Check against predefined functions
-        pred = predefined.find(expr.name)
-        if pred:
-            if pred.arity is not None and len(pos_args) != pred.arity:
-                st.error(f"function '{expr.name}' expects {pred.arity} argument(s), got {len(pos_args)}")
-
-            if pred.arg_types:
-                for i, expected in enumerate(pred.arg_types):
-                    if i < len(pos_args):
-                        actual = check_expr(env, st, pos_args[i])
-                        if not types_compatible(actual, expected):
-                            st.error(f"argument {i+1} of '{expr.name}' expects {pp_typ(expected)}, got {pp_typ(actual)}")
-
-            for _, e in named_args:
-                check_expr(env, st, e)
-
-            return pred.ret
-
-        # Not predefined - check in environment
-        b = env.lookup(expr.name)
-        if b:
-            if isinstance(b.typ, TFn):
-                if len(pos_args) != b.typ.arity:
-                    st.error(f"function '{expr.name}' expects {b.typ.arity} argument(s), got {len(pos_args)}")
-            else:
-                st.error(f"'{expr.name}' is not a function (type {pp_typ(b.typ)})")
-        else:
-            st.error(f"undefined function '{expr.name}'")
-
-        for arg in expr.args:
-            if isinstance(arg, ast.PosArg):
-                check_expr(env, st, arg.expr)
-            else:
-                check_expr(env, st, arg.expr)
-
-        return TAny()
-    elif isinstance(expr, ast.Struct):
-        seen = set()
-        checked_fields = []
-        for field, e in expr.fields:
-            if field in seen:
-                st.error(f"duplicate field '{field}' in struct '{expr.name}'")
-            seen.add(field)
-            checked_fields.append((field, check_expr(env, st, e)))
-
-        if expr.name == "Vec2":
-            return TTuple([TNum(), TNum()])
-        elif expr.name == "Vec3":
-            return TTuple([TNum(), TNum(), TNum()])
-        else:
-            return TStruct(expr.name, checked_fields)
-    elif isinstance(expr, ast.Access):
-        t = check_expr(env, st, expr.base)
-        for suffix in expr.suffixes:
-            t = check_access_suffix(env, st, t, suffix)
+    # -- expressions -----------------------------------------------------
+    def expr(self, e: ast.Expr) -> Typ:
+        t = self._expr(e)
+        e.ty = t
         return t
 
-    return TAny()
+    def _expr(self, e: ast.Expr) -> Typ:
+        if isinstance(e, (ast.Num, ast.Time)):
+            return NUM
+        if isinstance(e, ast.Str):
+            return STR
+        if isinstance(e, ast.Bool):
+            return BOOL
+        if isinstance(e, ast.ColorLiteral):
+            return COLOR
+        if isinstance(e, ast.Ident):
+            return self.ident(e)
+        if isinstance(e, ast.Tuple):
+            types = [self.expr(x) for x in e.items]
+            if len(types) not in (2, 3):
+                self.error("tuples must have 2 or 3 numbers (Vec2 or Vec3)")
+                return ANY
+            if not all(compatible(t, NUM) for t in types):
+                self.error(f"tuple items must be numbers, got ({', '.join(map(str, types))})")
+            return TVec(len(types))
+        if isinstance(e, ast.Array):
+            elem: Typ = ANY
+            for x in e.elements:
+                t = self.expr(x)
+                if isinstance(elem, TAny):
+                    elem = t
+                elif not compatible(t, elem):
+                    self.error(f"array items must all have one type, got {elem} and {t}")
+            if not isinstance(elem, TAny) and elem not in ARRAY_ELEMS:
+                self.error(f"arrays can hold Num, Vec2 or Vec3, not {elem}")
+                return ANY
+            return TArray(elem)
+        if isinstance(e, ast.Unop):
+            t = self.expr(e.expr)
+            if e.op == ast.UnOp.NOT:
+                if not compatible(t, BOOL):
+                    self.error(f"'not' needs a Bool, got {t}")
+                return BOOL
+            if not (compatible(t, NUM) or isinstance(t, TVec)):
+                self.error(f"unary '-' needs a Num or vector, got {t}")
+                return ANY
+            return t
+        if isinstance(e, ast.Binop):
+            return self.binop(e)
+        if isinstance(e, ast.Call):
+            return self.call(e)
+        if isinstance(e, ast.Access):
+            return self.access(e)
+        self.error("unsupported expression")
+        return ANY
 
+    def ident(self, e: ast.Ident) -> Typ:
+        b = self.lookup(e.name)
+        if b is not None:
+            if b.kind == "fn":
+                self.error(f"'{e.name}' is a function; call it with ()")
+                return ANY
+            if b.kind == "module":
+                self.error(f"'{e.name}' is a module; use {e.name}.name")
+                return ANY
+            b.used = True
+            e.binding = b
+            return b.typ
+        if e.name in VARIABLES:
+            return VARIABLES[e.name][1]
+        self.error(f"undefined variable '{e.name}'")
+        return ANY
 
-def check_access_suffix(env: Env, st: CheckerState, base_typ: Typ, suffix: ast.AccessSuffix) -> Typ:
-    """Check an access suffix and return the resulting type."""
-    if isinstance(suffix, ast.Field):
-        if isinstance(base_typ, TStruct):
-            fields = {name: typ for name, typ in base_typ.fields}
-            if suffix.name in fields:
-                return fields[suffix.name]
-            st.error(f"struct '{base_typ.name}' has no field '{suffix.name}'")
-            return TAny()
-        elif isinstance(base_typ, TTuple):
-            t = tuple_field_type(suffix.name, base_typ.elements)
-            if t is not None:
-                return t
-            st.warn(f"tuple has no field '{suffix.name}'")
-            return TAny()
-        elif isinstance(base_typ, TAny):
-            return TAny()
+    def binop(self, e: ast.Binop) -> Typ:
+        lt, rt = self.expr(e.left), self.expr(e.right)
+        op = e.op
+        if isinstance(lt, TAny) or isinstance(rt, TAny):
+            return BOOL if op not in (ast.BinOp.ADD, ast.BinOp.SUB, ast.BinOp.MUL, ast.BinOp.DIV) else ANY
+        if op in (ast.BinOp.ADD, ast.BinOp.SUB):
+            if lt == rt and (lt == NUM or isinstance(lt, TVec)):
+                return lt
+        elif op == ast.BinOp.MUL:
+            if lt == NUM and rt == NUM:
+                return NUM
+            if isinstance(lt, TVec) and rt == NUM:
+                return lt
+            if lt == NUM and isinstance(rt, TVec):
+                return rt
+        elif op == ast.BinOp.DIV:
+            if rt == NUM and (lt == NUM or isinstance(lt, TVec)):
+                return lt
+        elif op in (ast.BinOp.LT, ast.BinOp.GT, ast.BinOp.LTEQ, ast.BinOp.GTEQ):
+            if lt == NUM and rt == NUM:
+                return BOOL
+        elif op in (ast.BinOp.EQ, ast.BinOp.NOT_EQ):
+            if lt == rt and lt in (NUM, BOOL, STR, COLOR) or (lt == rt and isinstance(lt, TVec)):
+                return BOOL
+        elif op in (ast.BinOp.AND, ast.BinOp.OR):
+            if lt == BOOL and rt == BOOL:
+                return BOOL
+        self.error(f"'{op}' can't be used with {lt} and {rt}")
+        return BOOL if op in (ast.BinOp.LT, ast.BinOp.GT, ast.BinOp.LTEQ, ast.BinOp.GTEQ,
+                              ast.BinOp.EQ, ast.BinOp.NOT_EQ, ast.BinOp.AND, ast.BinOp.OR) else ANY
+
+    def call(self, e: ast.Call) -> Typ:
+        label = f"{e.module}.{e.name}" if e.module else e.name
+        if e.name in SHAPES and not e.module:
+            self.error(f"{e.name}(...) is a shape; use it with draw, e.g. draw {e.name}(...)")
+            return VOID
+        pos = e.pos_args()
+        types = [self.expr(a) for a in pos]
+        for na in e.named_args():
+            self.expr(na.expr)
+        e.arg_types = types
+
+        user = None
+        if e.module:
+            mod = self.lookup(e.module)
+            if mod is None or mod.kind != "module":
+                self.error(f"'{e.module}' is not an imported module")
+                return ANY
+            mod.used = True
+            user = mod.members.get(e.name)
+            if user is None or user.kind != "fn":
+                self.error(f"module '{e.module}' has no function '{e.name}'")
+                return ANY
+        elif e.name not in BUILTINS:
+            user = self.lookup(e.name)
+            if user is None:
+                self.error(f"undefined function '{e.name}'")
+                return ANY
+            if user.kind != "fn":
+                self.error(f"'{e.name}' is not a function")
+                return ANY
+
+        if user is not None:
+            user.used = True
+            e.binding = user
+            if e.named_args():
+                self.error(f"'{label}' takes no named arguments")
+            if len(pos) != len(user.params):
+                self.error(f"function '{label}' expects {len(user.params)} argument(s), got {len(pos)}")
+            for i, (t, (pname, pt)) in enumerate(zip(types, user.params)):
+                if not compatible(t, pt):
+                    self.error(f"argument {i + 1} ('{pname}') of '{label}' must be {pt}, got {t}")
+            return user.ret if user.ret is not None else ANY
+
+        b = BUILTINS[e.name]
+        if e.named_args():
+            self.error(f"'{e.name}' takes no named arguments")
+        if e.name == "print":
+            for t in types:
+                if not (isinstance(t, PRINTABLE) or t in (BOOL, STR, COLOR, ANY)):
+                    self.error(f"print can't show a {t}")
+            return VOID
+        if e.name == "load_texture" and not self.top_let:
+            self.error("load_texture can only be used in a top-level let, e.g. let tex = load_texture(\"a.png\")")
+        if e.name.startswith("is_key_") and pos and isinstance(pos[0], ast.Str) \
+                and pos[0].value.lower() not in KEY_NAMES:
+            self.error(f"unknown key name \"{pos[0].value}\" (use e.g. \"space\", \"left\", \"a\", \"1\")")
+        arities = sorted({len(p) for p, _ in b.sigs})
+        same_arity = [s for s in b.sigs if len(s[0]) == len(types)]
+        if not same_arity:
+            want = " or ".join(map(str, arities))
+            self.error(f"function '{e.name}' expects {want} argument(s), got {len(types)}")
+            return b.sigs[0][1]
+        for params, ret in same_arity:
+            if all(compatible(t, p) for t, p in zip(types, params)):
+                if isinstance(ret, TArray) and isinstance(ret.elem, TAny):
+                    return ANY
+                return ret
+        want = " or ".join("(" + ", ".join(map(str, p)) + ")" for p, _ in same_arity)
+        self.error(f"'{e.name}' expects {want}, got ({', '.join(map(str, types))})")
+        return same_arity[0][1]
+
+    def module_member(self, base: ast.Expr, sfx: List[ast.AccessSuffix]) -> Optional[Binding]:
+        """`mod.name` -> the member binding (or None if base is not a module)."""
+        if not isinstance(base, ast.Ident):
+            return None
+        b = self.lookup(base.name)
+        if b is None or b.kind != "module":
+            return None
+        b.used = True
+        if not sfx or not isinstance(sfx[0], ast.Field) or sfx[0].name not in b.members \
+                or b.members[sfx[0].name].kind == "fn":
+            self.error(f"module '{base.name}' has no variable "
+                       f"'{sfx[0].name if sfx and isinstance(sfx[0], ast.Field) else '?'}'")
+            return Binding("var", ANY, "0")
+        m = b.members[sfx[0].name]
+        m.used = True
+        return m
+
+    def access(self, e: ast.Access) -> Typ:
+        member = self.module_member(e.base, e.suffixes)
+        if member is not None:
+            e.member = member
+            t = member.typ
+            rest = e.suffixes[1:]
         else:
-            st.warn(f"field access on non-struct/tuple type {pp_typ(base_typ)}")
-            return TAny()
-    elif isinstance(suffix, ast.Index):
-        it = check_expr(env, st, suffix.expr)
-        if not types_compatible(it, TNum()):
-            st.error(f"array index must be numeric, got {pp_typ(it)}")
-
-        if isinstance(base_typ, TArray):
-            return base_typ.element_type
-        elif isinstance(base_typ, TTuple):
-            t = tuple_index_type(suffix.expr, base_typ.elements)
-            if t is not None:
-                return t
-            st.warn("tuple index is out of bounds")
-            return TAny()
-        elif isinstance(base_typ, TStr):
-            return TStr()
-        elif isinstance(base_typ, TAny):
-            return TAny()
-        else:
-            st.warn(f"index access on non-array type {pp_typ(base_typ)}")
-            return TAny()
-
-    return TAny()
-
-
-def check_binop(env: Env, st: CheckerState, op: str, left: ast.Expr, right: ast.Expr) -> Typ:
-    """Check a binary operation."""
-    lt = check_expr(env, st, left)
-    rt = check_expr(env, st, right)
-
-    if op in [ast.BinOp.ADD, ast.BinOp.SUB]:
-        r = additive_result(lt, rt)
-        if r is not None:
-            return r
-        st.error(f"arithmetic op requires matching numeric or tuple operands, got {pp_typ(lt)} and {pp_typ(rt)}")
-        return TAny()
-    elif op in [ast.BinOp.MUL, ast.BinOp.DIV]:
-        if not types_compatible(lt, TNum()):
-            st.error(f"left operand of arithmetic op must be numeric, got {pp_typ(lt)}")
-        if not types_compatible(rt, TNum()):
-            st.error(f"right operand of arithmetic op must be numeric, got {pp_typ(rt)}")
-        return TNum()
-    elif op in [ast.BinOp.LT, ast.BinOp.GT, ast.BinOp.LTEQ, ast.BinOp.GTEQ]:
-        if not types_compatible(lt, TNum()):
-            st.error(f"left operand of comparison must be numeric, got {pp_typ(lt)}")
-        if not types_compatible(rt, TNum()):
-            st.error(f"right operand of comparison must be numeric, got {pp_typ(rt)}")
-        return TBool()
-    elif op in [ast.BinOp.EQ, ast.BinOp.NOT_EQ]:
-        if not types_compatible(lt, rt):
-            st.error(f"equality operands have incompatible types: {pp_typ(lt)} vs {pp_typ(rt)}")
-        return TBool()
-    elif op in [ast.BinOp.AND, ast.BinOp.OR]:
-        if not types_compatible(lt, TBool()):
-            st.error(f"left operand of logical op must be bool, got {pp_typ(lt)}")
-        if not types_compatible(rt, TBool()):
-            st.error(f"right operand of logical op must be bool, got {pp_typ(rt)}")
-        return TBool()
-
-    return TAny()
-
-
-def check_not_bare_literal(st: CheckerState, kw: str, expr: ast.Expr) -> None:
-    """Warn if a bare literal is used."""
-    if isinstance(expr, ast.Num):
-        st.warn(f"'{kw}' called with a bare number literal")
-
-
-# Statement checker
-def check_stmt(env: Env, st: CheckerState, stmt: ast.Stmt) -> None:
-    """Check a statement."""
-    if isinstance(stmt, ast.Let):
-        t = check_expr(env, st, stmt.expr)
-        if stmt.type_annotation:
-            annotated_t = type_expr_to_typ(stmt.type_annotation)
-            if not types_compatible(t, annotated_t):
-                st.error(f"type annotation mismatch: expected {pp_typ(annotated_t)} but got {pp_typ(t)}")
-
-        dup_local = env.lookup_local(stmt.name) is not None
-        shadows_outer = (not dup_local) and env.lookup_outer(stmt.name) is not None
-
-        env.define(stmt.name, t)
-
-        if dup_local:
-            st.warn(f"variable '{stmt.name}' is already defined in this scope")
-        elif shadows_outer:
-            st.warn(f"variable '{stmt.name}' shadows an existing binding")
-
-    elif isinstance(stmt, ast.Return):
-        if not st.in_function:
-            st.error("'return' used outside a function body")
-        if stmt.expr:
-            check_expr(env, st, stmt.expr)
-
-    elif isinstance(stmt, ast.Draw):
-        check_not_bare_literal(st, "draw", stmt.expr)
-        check_expr(env, st, stmt.expr)
-
-    elif isinstance(stmt, ast.If):
-        ct = check_expr(env, st, stmt.cond)
-        if not types_compatible(ct, TBool()):
-            st.error(f"if condition must be bool, got {pp_typ(ct)}")
-        check_block(env, st, stmt.then_body)
-        if stmt.else_body:
-            check_block(env, st, stmt.else_body)
-
-    elif isinstance(stmt, ast.For):
-        it = check_expr(env, st, stmt.iterable)
-        if not (isinstance(it, TArray) or isinstance(it, TAny)):
-            st.error(f"for-in iterable must be an array, got {pp_typ(it)}")
-
-        inner_env = env.push_scope()
-        inner_env.define(stmt.var, TAny())
-        inner_st = CheckerState(
-            diags=st.diags,
-            in_function=st.in_function,
-            in_loop_or_event=True,
-            context=st.context
-        )
-        check_stmts(inner_env, inner_st, stmt.body)
-        unused = inner_env.unused_in_scope()
-        for name in unused:
-            if name != stmt.var:
-                inner_st.warn(f"variable '{name}' is defined but never used")
-
-    elif isinstance(stmt, ast.Assign):
-        b = env.lookup(stmt.accessor.name)
-        if b is None:
-            st.error(f"undefined variable '{stmt.accessor.name}'")
-            base_typ = TAny()
-        else:
-            base_typ = b.typ
-
-        if stmt.op in [ast.AssignOp.PLUS_SET, ast.AssignOp.MINUS_SET]:
-            env.mark_used(stmt.accessor.name)
-
-        lhs_typ = base_typ
-        for suffix in stmt.accessor.suffixes:
-            lhs_typ = check_access_suffix(env, st, lhs_typ, suffix)
-
-        rt = check_expr(env, st, stmt.expr)
-
-        if stmt.op in [ast.AssignOp.PLUS_SET, ast.AssignOp.MINUS_SET]:
-            if additive_result(lhs_typ, rt) is None:
-                st.error(f"+= / -= requires matching numeric or tuple operands, got {pp_typ(lhs_typ)} and {pp_typ(rt)}")
-        else:  # Set
-            if not types_compatible(lhs_typ, rt):
-                st.error(f"assignment type mismatch: cannot assign {pp_typ(rt)} to {pp_typ(lhs_typ)}")
-
-    elif isinstance(stmt, ast.ExprStmt):
-        check_expr(env, st, stmt.expr)
-
-
-def check_block(env: Env, st: CheckerState, stmts: List[ast.Stmt]) -> None:
-    """Check a block of statements."""
-    inner_env = env.push_scope()
-    check_stmts(inner_env, st, stmts)
-    unused = inner_env.unused_in_scope()
-    for name in unused:
-        st.warn(f"variable '{name}' is defined but never used")
-
-
-def check_stmts(env: Env, st: CheckerState, stmts: List[ast.Stmt]) -> None:
-    """Check a list of statements."""
-    for stmt in stmts:
-        check_stmt(env, st, stmt)
-
-
-# Top-level checker
-def check_top_level(env: Env, st: CheckerState, item: ast.TopLevel) -> None:
-    """Check a top-level declaration."""
-    if isinstance(item, ast.FnDecl):
-        seen = set()
-        for p, _ in item.params:
-            if p in seen:
-                st.error(f"duplicate parameter name '{p}'")
-            seen.add(p)
-
-        fn_env = env.push_scope()
-        for p, te in item.params:
-            t = type_expr_to_typ(te) if te else TNum()
-            fn_env.define(p, t)
-
-        fn_st = CheckerState(
-            diags=st.diags,
-            in_function=True,
-            in_loop_or_event=st.in_loop_or_event,
-            context=f"function '{item.name}'"
-        )
-        check_stmts(fn_env, fn_st, item.body)
-
-        unused = fn_env.unused_in_scope()
-        for name in unused:
-            fn_st.warn(f"variable '{name}' is defined but never used")
-
-    elif isinstance(item, ast.EventBlock):
-        check_expr(env, st, item.trigger)
-        ev_env = env.push_scope()
-        ev_st = CheckerState(
-            diags=st.diags,
-            in_function=st.in_function,
-            in_loop_or_event=True,
-            context="event block"
-        )
-        check_stmts(ev_env, ev_st, item.body)
-        unused = ev_env.unused_in_scope()
-        for name in unused:
-            ev_st.warn(f"variable '{name}' is defined but never used")
-
-    elif isinstance(item, ast.TimeBlock):
-        it = check_expr(env, st, item.interval)
-        if not (isinstance(it, TNum) or isinstance(it, TStr) or isinstance(it, TTime) or isinstance(it, TAny)):
-            st.error(f"'every' interval must be a numeric or time value, got {pp_typ(it)}")
-
-        ev_env = env.push_scope()
-        ev_st = CheckerState(
-            diags=st.diags,
-            in_function=st.in_function,
-            in_loop_or_event=True,
-            context="time block"
-        )
-        check_stmts(ev_env, ev_st, item.body)
-        unused = ev_env.unused_in_scope()
-        for name in unused:
-            ev_st.warn(f"variable '{name}' is defined but never used")
-
-    elif isinstance(item, ast.LoopBlock):
-        lp_env = env.push_scope()
-        lp_st = CheckerState(
-            diags=st.diags,
-            in_function=st.in_function,
-            in_loop_or_event=True,
-            context="loop block"
-        )
-        check_stmts(lp_env, lp_st, item.body)
-        unused = lp_env.unused_in_scope()
-        for name in unused:
-            lp_st.warn(f"variable '{name}' is defined but never used")
-
-    elif isinstance(item, (ast.Let, ast.Return, ast.Draw, ast.If, ast.For, ast.Assign, ast.ExprStmt)):
-        # It's a statement directly
-        if isinstance(item, ast.Let):
-            t = check_expr(env, st, item.expr)
-            if item.type_annotation:
-                annotated_t = type_expr_to_typ(item.type_annotation)
-                if not types_compatible(t, annotated_t):
-                    st.error(f"type annotation mismatch: expected {pp_typ(annotated_t)} but got {pp_typ(t)}")
-
-            if env.lookup_local(item.name) is not None:
-                st.error(f"top-level name '{item.name}' is already defined "
-                         f"{'as a builtin' if is_predefined(item.name) else 'in this scope'}")
-            env.define(item.name, t)
-        else:
-            check_stmt(env, st, item)
-
-def check_config(env: Env, st: CheckerState, items: List[Tuple[str, ast.Expr]]) -> None:
-    """Check config items."""
-    seen = set()
-    for key, expr in items:
-        if key in seen:
-            st.error(f"duplicate config key '{key}'")
-        seen.add(key)
-        t = check_config_expr(env, st, expr)
-        env.define(key, t)
-
-
-def check_config_constraints(st: CheckerState, items: List[Tuple[str, ast.Expr]]) -> None:
-    """Check config constraints."""
-    def find_cfg(k: str) -> Optional[ast.Expr]:
-        for key, expr in items:
-            if key == k:
-                return expr
-        return None
-
-    # Check render mode constraints
-    mode = find_cfg("mode")
-    mode_is_render = False
-    if mode is not None:
-        if isinstance(mode, ast.Ident) and mode.name == "render":
-            mode_is_render = True
-        elif isinstance(mode, ast.Str) and mode.value == "render":
-            mode_is_render = True
-
-    if mode_is_render:
-        duration = find_cfg("duration")
-        if duration is None:
-            st.error("config 'duration' is required when mode is 'render'")
-        else:
-            if isinstance(duration, ast.Num) and duration.value <= 0:
-                st.error("config 'duration' must be > 0")
-            elif isinstance(duration, ast.Time) and duration.value <= 0:
-                st.error("config 'duration' must be > 0")
-            elif isinstance(duration, ast.Ident):
-                st.warn("config 'duration' should be a numeric or time literal")
-
-    # Check positive numeric configs
-    for key in ["fps", "width", "height"]:
-        val = find_cfg(key)
-        if val is not None:
-            if isinstance(val, ast.Num) and val.value <= 0:
-                st.error(f"config '{key}' must be > 0")
-            elif isinstance(val, ast.Time) and val.value <= 0:
-                st.error(f"config '{key}' must be > 0")
-
-
-def check_imports(st: CheckerState, imports: List[ast.Import], env: Env, builtin_names: Set[str]) -> None:
-    """Check imports."""
-    seen = set()
-    for imp in imports:
-        if imp.name in seen:
-            st.error(f"duplicate import name '{imp.name}'")
-        seen.add(imp.name)
-
-        if imp.from_path == "":
-            st.error(f"import '{imp.name}' has an empty source path")
-
-        if imp.name in builtin_names:
-            st.error(f"import '{imp.name}' conflicts with a builtin of the same name")
-
-        if imp.name not in seen and imp.name not in builtin_names:
-            env.define(imp.name, TAny())
-
-
-def builtin_name_table() -> Set[str]:
-    """Get the set of builtin names."""
-    return {name for name, _ in builtin_functions}
-
-
-def register_function_names(env: Env, items: List[ast.TopLevel]) -> None:
-    """Register function names in the environment."""
-    for item in items:
-        if isinstance(item, ast.FnDecl):
-            if env.lookup_local(item.name) is None:
-                env.define(item.name, TFn(len(item.params)))
-
-
-def register_builtin_names(env: Env) -> None:
-    """Register builtin names in the environment."""
-    for name, typ in builtin_functions:
-        env.define(name, typ)
-
-
-def register_magic_consts(env: Env) -> None:
-    """Register magic constants."""
-    env.define("pi", TNum())
-
-
-# Public entry point
-def check(prog: ast.Program) -> List[Diagnostic]:
-    """Check a program and return diagnostics."""
-    env = Env()
-    st = CheckerState(context="top level")
-
-    builtin_names = builtin_name_table()
-
-    # Register imports
-    import_names = {imp.name for imp in prog.imports}
-    config_names = {key for key, _ in prog.config}
-
-    # Register builtins
-    register_builtin_names(env)
-    register_magic_consts(env)
-
-    # Check imports
-    check_imports(st, prog.imports, env, builtin_names)
-
-    # Check config
-    check_config(env, st, prog.config)
-    check_config_constraints(st, prog.config)
-
-    # Register functions
-    register_function_names(env, prog.items)
-
-    # Check function collisions
-    fn_seen = set()
-    for item in prog.items:
-        if isinstance(item, ast.FnDecl):
-            if item.name in fn_seen:
-                st.error(f"duplicate function declaration '{item.name}'")
+            t = self.expr(e.base)
+            rest = e.suffixes
+        for s in rest:
+            t = self.suffix(t, s)
+        return t
+
+    def suffix(self, t: Typ, s: ast.AccessSuffix) -> Typ:
+        if isinstance(t, TAny):
+            if isinstance(s, ast.Index):
+                self.expr(s.expr)
+            return ANY
+        if isinstance(s, ast.Field):
+            if isinstance(t, TVec) and VEC_FIELDS.get(s.name, 9) < t.n:
+                return NUM
+            self.error(f"{t} has no field '{s.name}'")
+            return ANY
+        it = self.expr(s.expr)
+        if not compatible(it, NUM):
+            self.error(f"index must be a Num, got {it}")
+        if isinstance(t, TArray):
+            return t.elem
+        if isinstance(t, TVec):
+            if isinstance(s.expr, ast.Num) and s.expr.value in range(t.n):
+                return NUM
+            self.error(f"a {t} can only be indexed with a constant 0..{t.n - 1}; use .x/.y/.z")
+            return ANY
+        self.error(f"{t} can't be indexed")
+        return ANY
+
+    # -- statements ------------------------------------------------------
+    def block(self, stmts: List):
+        self.push()
+        for s in stmts:
+            self.stmt(s)
+        self.pop()
+
+    def stmt(self, s):
+        self.line = getattr(s, "line", self.line)
+        if isinstance(s, ast.Let):
+            self.let(s, prefix="", is_global=False)
+        elif isinstance(s, ast.Assign):
+            self.assign(s)
+        elif isinstance(s, ast.Draw):
+            self.draw(s.expr)
+        elif isinstance(s, ast.Return):
+            self.ret(s)
+        elif isinstance(s, ast.If):
+            if not compatible(self.expr(s.cond), BOOL):
+                self.error(f"if condition must be a Bool, got {s.cond.ty}")
+            self.block(s.then_body)
+            if s.else_body is not None:
+                self.block(s.else_body)
+        elif isinstance(s, ast.For):
+            self.for_loop(s)
+        elif isinstance(s, ast.ExprStmt):
+            if not isinstance(s.expr, ast.Call):
+                self.expr(s.expr)
+                self.error("this expression does nothing on its own (did you mean an assignment?)")
             else:
-                if item.name in builtin_names:
-                    st.error(f"function '{item.name}' conflicts with a builtin of the same name")
-                elif item.name in import_names:
-                    st.error(f"function '{item.name}' conflicts with an import of the same name")
-                elif item.name in config_names:
-                    st.error(f"function '{item.name}' conflicts with a config key of the same name")
-                fn_seen.add(item.name)
+                self.expr(s.expr)
 
-    # Check top-level items
-    for item in prog.items:
-        check_top_level(env, st, item)
+    def let(self, s: ast.Let, prefix: str, is_global: bool):
+        self.top_let = is_global
+        t = self.expr(s.expr)
+        self.top_let = False
+        if s.type_annotation is not None:
+            try:
+                ann = type_of_annotation(s.type_annotation)
+            except LuminaError as err:
+                self.error(err.message)
+                ann = ANY
+            if isinstance(t, TArray) and isinstance(t.elem, TAny) and isinstance(ann, TArray):
+                t = ann
+            elif not compatible(t, ann):
+                self.error(f"'{s.name}' is declared {ann} but its value is {t}")
+            t = ann if not isinstance(ann, TAny) else t
+        if isinstance(t, TArray) and isinstance(t.elem, TAny):
+            t = TArray(NUM)  # empty array without annotation
+        if t == VOID:
+            self.error(f"the value of '{s.name}' has no value (the function returns nothing)")
+            t = ANY
+        b = self.define(s.name, "var", t, prefix, is_global)
+        s.binding = b
+        if is_global and not self.quiet:
+            self.globals.append(b)
 
-    # Sort diagnostics: errors first, then warnings
-    errors = [d for d in st.diags if d.severity == Severity.ERROR]
-    warnings = [d for d in st.diags if d.severity == Severity.WARNING]
-    return errors + warnings
+    def assign(self, s: ast.Assign):
+        acc = s.accessor
+        b = self.lookup(acc.name)
+        if b is not None and b.kind == "module":
+            m = self.module_member(ast.Ident(acc.name), acc.suffixes)
+            b, sfx = m, acc.suffixes[1:]
+        else:
+            sfx = acc.suffixes
+        if b is None:
+            self.error(f"undefined variable '{acc.name}'"
+                       + (" (built-ins can't be assigned)" if acc.name in VARIABLES else ""))
+            self.expr(s.expr)
+            return
+        if b.kind == "fn":
+            self.error(f"'{acc.name}' is a function and can't be assigned")
+            self.expr(s.expr)
+            return
+        acc.binding = b
+        acc.resolved_suffixes = sfx
+        if s.op != ast.AssignOp.SET or sfx:
+            b.used = True
+        t = b.typ
+        for x in sfx:
+            t = self.suffix(t, x)
+        rt = self.expr(s.expr)
+        if isinstance(t, TArray) and not sfx:
+            self.error("arrays can't be reassigned; change them with push(...) or xs[i] = ...")
+        elif s.op == ast.AssignOp.SET:
+            if not compatible(rt, t):
+                self.error(f"can't assign {rt} to '{acc.name}' ({t})")
+        elif not (isinstance(t, TAny) or isinstance(rt, TAny) or (t == rt and (t == NUM or isinstance(t, TVec)))):
+            self.error(f"'{s.op}' needs matching numbers or vectors, got {t} and {rt}")
+        s.lhs_type = t
+
+    def draw(self, e: ast.Expr):
+        if not isinstance(e, ast.Call) or e.name not in SHAPES or e.module:
+            self.expr(e) if not isinstance(e, ast.Call) else None
+            self.error(f"draw needs a shape: {', '.join(SHAPES)}")
+            return
+        shape = SHAPES[e.name]
+        types = [self.expr(a) for a in e.pos_args()]
+        if len(types) != len(shape.params):
+            self.error(f"{e.name} expects {len(shape.params)} argument(s), got {len(types)}")
+        for i, (t, p) in enumerate(zip(types, shape.params)):
+            if not compatible(t, p):
+                self.error(f"argument {i + 1} of {e.name} must be {p}, got {t}")
+        for na in e.named_args():
+            t = self.expr(na.expr)
+            if na.name not in shape.named:
+                self.error(f"{e.name} has no option '{na.name}' (options: {', '.join(shape.named)})")
+            elif not compatible(t, shape.named[na.name][0]):
+                self.error(f"{e.name} option '{na.name}' must be {shape.named[na.name][0]}, got {t}")
+        e.ty = VOID
+
+    def ret(self, s: ast.Return):
+        if self.fn is None:
+            self.error("'return' can only be used inside a function")
+            if s.expr is not None:
+                self.expr(s.expr)
+            return
+        t = self.expr(s.expr) if s.expr is not None else VOID
+        if isinstance(t, TArray) or t == TEXTURE:
+            self.error(f"functions can't return a {t}")
+        if self.quiet:
+            if self.fn.ret is None and not isinstance(t, TAny):
+                self.fn.ret = t
+        elif self.fn.ret is not None and not compatible(t, self.fn.ret):
+            self.error(f"function returns {t} here but {self.fn.ret} elsewhere")
+
+    def for_loop(self, s: ast.For):
+        it = s.iterable
+        s.is_range = isinstance(it, ast.Call) and it.name == "range" and not it.module
+        t = self.expr(it)
+        if s.is_range:
+            elem = NUM
+        elif isinstance(t, TArray):
+            elem = t.elem
+        else:
+            if not isinstance(t, TAny):
+                self.error(f"for-in needs an array or range(a, b), got {t}")
+            elem = ANY
+        self.push()
+        s.binding = self.define(s.var, "loopvar", elem)
+        for x in s.body:
+            self.stmt(x)
+        self.pop()
+
+    # -- functions and programs ------------------------------------------
+    def declare_fn(self, fn: ast.FnDecl, prefix: str, unit: str):
+        self.line = fn.line
+        if fn.name in BUILTINS or fn.name in SHAPES or fn.name in VARIABLES:
+            self.error(f"function '{fn.name}' conflicts with a built-in of the same name")
+            return
+        if fn.name in self.scopes[-1]:
+            self.error(f"'{fn.name}' is already defined")
+            return
+        params = []
+        seen = set()
+        for pname, te in fn.params:
+            if pname in seen:
+                self.error(f"duplicate parameter name '{pname}' in '{fn.name}'")
+            seen.add(pname)
+            try:
+                pt = type_of_annotation(te) if te is not None else NUM
+            except LuminaError as err:
+                self.error(err.message)
+                pt = ANY
+            params.append((pname, pt))
+        b = Binding("fn", ANY, f"lm_{prefix}{fn.name}", fn.line, params=params)
+        self.scopes[-1][fn.name] = b
+        self.fns.append(FnInfo(b, fn, unit))
+
+    def check_fn_body(self, info: FnInfo):
+        fn, b = info.decl, info.binding
+        self.ctx, self.line, self.fn = f"function '{fn.name}'", fn.line, b
+        self.names_seen = {}
+        self.push()
+        for pname, pt in b.params:
+            pb = self.define(pname, "param", pt)
+            pb.used = True
+        fn.param_bindings = list(self.scopes[-1].values())
+        for s in fn.body:
+            self.stmt(s)
+        self.pop()
+        self.fn, self.ctx = None, "top level"
+
+    def check_unit(self, prog: ast.Program, prefix: str, unit: str, is_module: bool):
+        """Check one file's top level. Functions are already declared in the current scope."""
+        for item in prog.items:
+            self.line = getattr(item, "line", self.line)
+            if isinstance(item, ast.FnDecl):
+                continue
+            if is_module and not isinstance(item, ast.Let):
+                self.error("a module can only contain fn and let")
+                continue
+            if isinstance(item, ast.Let):
+                self.let(item, prefix, is_global=True)
+            elif isinstance(item, ast.LoopBlock):
+                self.ctx = "loop block"
+                self.block(item.body)
+            elif isinstance(item, ast.EventBlock):
+                self.ctx = "event block"
+                if not compatible(self.expr(item.trigger), BOOL):
+                    self.error(f"'on' needs a Bool condition, e.g. on mouse_clicked(), got {item.trigger.ty}")
+                self.block(item.body)
+            elif isinstance(item, ast.TimeBlock):
+                self.ctx = "time block"
+                if not compatible(self.expr(item.interval), NUM):
+                    self.error(f"'every' needs a time like 500ms or 2s, got {item.interval.ty}")
+                elif isinstance(item.interval, (ast.Num, ast.Time)) and \
+                        (item.interval.value if isinstance(item.interval, ast.Num) else item.interval.seconds) <= 0:
+                    self.error("'every' interval must be greater than 0")
+                self.block(item.body)
+            else:
+                self.stmt(item)
+            self.ctx = "top level"
+
+    def check_unit_and_functions(self, prog: ast.Program, prefix: str, unit: str,
+                                 is_module: bool, infos: List[FnInfo]):
+        """Globals and function return types depend on each other, so run two quiet
+        passes to infer them, then one real pass that reports diagnostics."""
+        self.quiet = True
+        for _ in range(2):
+            self.names_seen = {}
+            self.check_unit(prog, prefix, unit, is_module)
+            for info in infos:
+                self.check_fn_body(info)
+            for item in prog.items:
+                if isinstance(item, ast.Let):
+                    self.scopes[-1].pop(item.name, None)
+        self.quiet = False
+        for info in infos:
+            if info.binding.ret is None:
+                info.binding.ret = VOID
+        self.names_seen = {}
+        self.check_unit(prog, prefix, unit, is_module)
+        for info in infos:
+            self.check_fn_body(info)
+
+    def load_module(self, imp: ast.Import, base_dir: str) -> Optional[Binding]:
+        path = os.path.join(base_dir, imp.from_path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                mod = lparser.parse(tokeniser.tokenise(f.read()))
+        except OSError:
+            self.error(f"can't open module '{imp.from_path}'")
+            return None
+        except LuminaError as err:
+            self.error(f"in module '{imp.from_path}': {err.message}")
+            return None
+        if mod.imports or mod.config:
+            self.error(f"module '{imp.from_path}' can't have import or config")
+        saved_file, self.file = self.file, imp.from_path
+        prefix = f"{imp.name}__"
+        self.push()
+        n_fns = len(self.fns)
+        for item in mod.items:
+            if isinstance(item, ast.FnDecl):
+                self.declare_fn(item, prefix, imp.name)
+        self.check_unit_and_functions(mod, prefix, imp.name, True, self.fns[n_fns:])
+        members = self.scopes.pop()
+        self.file = saved_file
+        self.units.append((imp.name, mod))
+        return Binding("module", ANY, "", imp.line, members=members)
+
+    def check_config(self, items) -> Config:
+        cfg = Config()
+        seen = set()
+        for key, v in items:
+            if key in seen:
+                self.error(f"duplicate config key '{key}'")
+            seen.add(key)
+            if key in ("width", "height", "fps"):
+                if isinstance(v, ast.Num) and v.value > 0 and v.value.is_integer():
+                    setattr(cfg, key, int(v.value))
+                else:
+                    self.error(f"config '{key}' must be a whole number greater than 0")
+            elif key == "title":
+                if isinstance(v, ast.Str):
+                    cfg.title = v.value
+                else:
+                    self.error("config 'title' must be a string")
+            elif key == "mode":
+                if isinstance(v, ast.Ident) and v.name in ("interactive", "render"):
+                    cfg.mode = v.name
+                else:
+                    self.error("config 'mode' must be interactive or render")
+            elif key == "duration":
+                secs = v.seconds if isinstance(v, ast.Time) else v.value if isinstance(v, ast.Num) else None
+                if secs is None or secs <= 0:
+                    self.error("config 'duration' must be a time greater than 0, e.g. 10s")
+                else:
+                    cfg.duration = secs
+            elif key == "background":
+                if isinstance(v, ast.ColorLiteral):
+                    cfg.background = v.value
+                else:
+                    self.error("config 'background' must be a color like #000000")
+            else:
+                self.warn(f"unknown config key '{key}' is ignored")
+        if cfg.mode == "render" and cfg.duration is None:
+            self.error("config 'duration' is required when mode is render")
+        if cfg.mode != "render" and cfg.duration is not None:
+            self.warn("config 'duration' is ignored unless mode = render")
+        return cfg
+
+    def check_program(self, prog: ast.Program, base_dir: str) -> Checked:
+        self.units: List[Tuple[str, ast.Program]] = []
+        self.push()  # global scope
+        cfg = self.check_config(prog.config)
+        for imp in prog.imports:
+            self.line = imp.line
+            if imp.name in self.scopes[-1] or imp.name in BUILTINS or imp.name in VARIABLES:
+                self.error(f"import name '{imp.name}' is already used")
+                continue
+            m = self.load_module(imp, base_dir)
+            if m is not None:
+                self.scopes[-1][imp.name] = m
+        n_fns = len(self.fns)
+        for item in prog.items:
+            if isinstance(item, ast.FnDecl):
+                self.declare_fn(item, "", "")
+        self.check_unit_and_functions(prog, "", "", False, self.fns[n_fns:])
+        for name, b in self.scopes[-1].items():
+            if b.kind == "var" and not b.used:
+                self.warn(f"variable '{name}' is defined but never used", b.line)
+            if b.kind == "module" and not b.used:
+                self.warn(f"import '{name}' is never used", b.line)
+        self.units.append(("", prog))
+        return Checked(cfg, self.fns, self.units, self.globals)
+
+
+def check(prog: ast.Program, base_dir: str = ".") -> Tuple[List[Diagnostic], Checked]:
+    c = Checker()
+    checked = c.check_program(prog, base_dir)
+    errors = [d for d in c.diags if d.severity == Severity.ERROR]
+    warnings = [d for d in c.diags if d.severity == Severity.WARNING]
+    return errors + warnings, checked
 
 
 def print_diagnostics(diags: List[Diagnostic]) -> None:
-    """Print diagnostics."""
     if not diags:
         print("[OK] No issues found.")
         return
-
-    errors = [d for d in diags if d.severity == Severity.ERROR]
-    warnings = [d for d in diags if d.severity == Severity.WARNING]
-    print(f"{len(errors)} error(s), {len(warnings)} warning(s)\n")
+    n_err = sum(d.severity == Severity.ERROR for d in diags)
+    print(f"{n_err} error(s), {len(diags) - n_err} warning(s)\n")
     for d in diags:
-        print(pp_diagnostic(d))
+        print(d.pp())

@@ -1,5 +1,3 @@
-# lumina/__init__.py
-"""Lumina - A Python implementation of the Lumen graphics scripting language."""
+"""Lumina: a small graphics scripting language that compiles to C + raylib."""
 
-__version__ = "0.1.0"
-
+__version__ = "0.2.0"

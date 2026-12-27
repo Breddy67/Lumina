@@ -1,214 +1,77 @@
-"""Type definitions for the Lumina language."""
+"""Lumina's type system. Every type compares by value."""
 
 from dataclasses import dataclass
-from typing import List, Tuple, Optional
 
 
+@dataclass(frozen=True)
 class Typ:
-    """Base class for types."""
-    def __eq__(self, other):
-        return isinstance(other, self.__class__)
-    
-    def __hash__(self):
-        return hash(self.__class__.__name__)
+    def __str__(self) -> str:
+        return type(self).__name__[1:]
 
 
+@dataclass(frozen=True)
 class TNum(Typ):
-    """Numeric type."""
-    def __repr__(self):
-        return "Num"
-    
-    def __eq__(self, other):
-        return isinstance(other, TNum)
-    
-    def __hash__(self):
-        return hash("TNum")
+    pass
 
 
+@dataclass(frozen=True)
 class TBool(Typ):
-    """Boolean type."""
-    def __repr__(self):
-        return "Bool"
-    
-    def __eq__(self, other):
-        return isinstance(other, TBool)
-    
-    def __hash__(self):
-        return hash("TBool")
+    pass
 
 
+@dataclass(frozen=True)
 class TStr(Typ):
-    """String type."""
-    def __repr__(self):
-        return "Str"
-    
-    def __eq__(self, other):
-        return isinstance(other, TStr)
-    
-    def __hash__(self):
-        return hash("TStr")
+    pass
 
 
+@dataclass(frozen=True)
 class TColor(Typ):
-    """Color type."""
-    def __repr__(self):
-        return "Color"
-    
-    def __eq__(self, other):
-        return isinstance(other, TColor)
-    
-    def __hash__(self):
-        return hash("TColor")
+    pass
 
 
-class TTime(Typ):
-    """Time type."""
-    def __repr__(self):
-        return "Time"
-    
-    def __eq__(self, other):
-        return isinstance(other, TTime)
-    
-    def __hash__(self):
-        return hash("TTime")
+@dataclass(frozen=True)
+class TTexture(Typ):
+    pass
 
 
-@dataclass
-class TTuple(Typ):
-    """Tuple type."""
-    elements: List[Typ]
-    
-    def __repr__(self):
-        return f"Tuple({self.elements})"
-    
-    def __eq__(self, other):
-        if not isinstance(other, TTuple):
-            return False
-        if len(self.elements) != len(other.elements):
-            return False
-        return all(a == b for a, b in zip(self.elements, other.elements))
-    
-    def __hash__(self):
-        return hash(("TTuple", tuple(self.elements)))
+@dataclass(frozen=True)
+class TVec(Typ):
+    """Vec2 or Vec3: a tuple of 2 or 3 numbers."""
+    n: int
+
+    def __str__(self) -> str:
+        return f"Vec{self.n}"
 
 
-@dataclass
+@dataclass(frozen=True)
 class TArray(Typ):
-    """Array type."""
-    element_type: Typ
-    
-    def __repr__(self):
-        return f"Array({self.element_type})"
-    
-    def __eq__(self, other):
-        if not isinstance(other, TArray):
-            return False
-        return self.element_type == other.element_type
-    
-    def __hash__(self):
-        return hash(("TArray", self.element_type))
+    elem: Typ
+
+    def __str__(self) -> str:
+        return f"[{self.elem}]"
 
 
-@dataclass
-class TStruct(Typ):
-    """Structure type."""
-    name: str
-    fields: List[Tuple[str, Typ]]
-    
-    def __repr__(self):
-        return f"Struct({self.name}, {self.fields})"
-    
-    def __eq__(self, other):
-        if not isinstance(other, TStruct):
-            return False
-        if self.name != other.name:
-            return False
-        if len(self.fields) != len(other.fields):
-            return False
-        return all((n1 == n2 and t1 == t2) for (n1, t1), (n2, t2) in zip(self.fields, other.fields))
-    
-    def __hash__(self):
-        return hash(("TStruct", self.name, tuple(self.fields)))
-
-
-@dataclass
-class TFn(Typ):
-    """Function type."""
-    arity: int
-    
-    def __repr__(self):
-        return f"Fn/{self.arity}"
-    
-    def __eq__(self, other):
-        if not isinstance(other, TFn):
-            return False
-        return self.arity == other.arity
-    
-    def __hash__(self):
-        return hash(("TFn", self.arity))
-
-
+@dataclass(frozen=True)
 class TVoid(Typ):
-    """Void type."""
-    def __repr__(self):
-        return "Void"
-    
-    def __eq__(self, other):
-        return isinstance(other, TVoid)
-    
-    def __hash__(self):
-        return hash("TVoid")
+    def __str__(self) -> str:
+        return "nothing"
 
 
+@dataclass(frozen=True)
 class TAny(Typ):
-    """Any type."""
-    def __repr__(self):
-        return "Any"
-    
-    def __eq__(self, other):
-        return isinstance(other, TAny)
-    
-    def __hash__(self):
-        return hash("TAny")
+    """Unknown: produced after an error so one mistake reports once."""
+    def __str__(self) -> str:
+        return "unknown"
 
 
-class TShape(Typ):
-    """Shape type."""
-    def __repr__(self):
-        return "Shape"
-    
-    def __eq__(self, other):
-        return isinstance(other, TShape)
-    
-    def __hash__(self):
-        return hash("TShape")
+NUM, BOOL, STR, COLOR, TEXTURE = TNum(), TBool(), TStr(), TColor(), TTexture()
+VEC2, VEC3, VOID, ANY = TVec(2), TVec(3), TVoid(), TAny()
+ARRAY_ELEMS = (NUM, VEC2, VEC3)
 
 
-def pp_typ(t: Typ) -> str:
-    """Pretty print a type."""
-    if isinstance(t, TNum):
-        return "Num"
-    elif isinstance(t, TBool):
-        return "Bool"
-    elif isinstance(t, TStr):
-        return "Str"
-    elif isinstance(t, TColor):
-        return "Color"
-    elif isinstance(t, TTime):
-        return "Time"
-    elif isinstance(t, TTuple):
-        return f"Tuple({', '.join(pp_typ(e) for e in t.elements)})"
-    elif isinstance(t, TArray):
-        return f"Array({pp_typ(t.element_type)})"
-    elif isinstance(t, TStruct):
-        return f"Struct({t.name})"
-    elif isinstance(t, TFn):
-        return f"Fn/{t.arity}"
-    elif isinstance(t, TVoid):
-        return "Void"
-    elif isinstance(t, TAny):
-        return "Any"
-    elif isinstance(t, TShape):
-        return "Shape"
-    else:
-        return "Unknown"
+def compatible(actual: Typ, expected: Typ) -> bool:
+    if isinstance(actual, TAny) or isinstance(expected, TAny):
+        return True
+    if isinstance(actual, TArray) and isinstance(expected, TArray):
+        return compatible(actual.elem, expected.elem)
+    return actual == expected

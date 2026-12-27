@@ -6,13 +6,10 @@ config {
 }
 
 let scale = 0.02
-let step = 3
 
 loop {
   clear()
-  let y = 0
   for y in range(0, height) {
-    let x = 0
     for x in range(0, width) {
       let n = noise2(x * scale, y * scale)
       let v = (n + 1) / 2

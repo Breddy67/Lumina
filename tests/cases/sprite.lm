@@ -1,0 +1,6 @@
+// textures load once at the top level and draw with Sprite
+let tex = load_texture("player.png")
+loop {
+  draw Sprite(tex, (10, 20))
+  draw Sprite(tex, (30, 40), scale=2, rotation=45, color=#ff0000)
+}

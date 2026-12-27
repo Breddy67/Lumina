@@ -1,0 +1,22 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Get the raylib 5.0 headers (the tests use a fake raylib, so no library is needed)
+        run: |
+          git clone --depth 1 --branch 5.0 https://github.com/raysan5/raylib.git /tmp/raylib
+          mkdir -p "$HOME/raylib/include"
+          cp /tmp/raylib/src/raylib.h /tmp/raylib/src/raymath.h "$HOME/raylib/include/"
+          echo "LUMINA_RAYLIB=$HOME/raylib" >> "$GITHUB_ENV"
+      - name: Run tests
+        run: python tests/run_tests.py

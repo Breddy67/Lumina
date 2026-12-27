@@ -1,0 +1,2 @@
+// expect: 'sqrt' expects (Num), got (Str)
+print(sqrt("a"))

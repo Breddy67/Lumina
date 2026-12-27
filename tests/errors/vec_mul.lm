@@ -1,0 +1,2 @@
+// expect: '*' can't be used with Vec2 and Vec2
+print((1, 2) * (3, 4))

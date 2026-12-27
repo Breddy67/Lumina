@@ -1,0 +1,22 @@
+// on / every blocks, input functions and per-frame built-in variables
+let clicks = 0
+let ticks = 0
+
+on mouse_clicked() {
+  clicks += 1
+  print("click at", mouse)
+}
+on is_key_pressed("SPACE") {
+  print("space pressed")
+}
+every 500ms {
+  ticks += 1
+  print("tick", ticks, time)
+}
+
+loop {
+  print(time, dt, width, height, get_mouse_x(), get_mouse_y(), get_mouse_position())
+  print(mouse_down(), mouse_released(), is_key_down("space"), is_key_down("a"), is_key_released("space"), is_key_up("left"))
+  print(get_mouse_wheel(), get_char_pressed(), get_fps(), get_screen_width(), get_screen_height())
+  print(is_mouse_button_down(MOUSE_LEFT), is_mouse_button_pressed(MOUSE_RIGHT), clicks)
+}

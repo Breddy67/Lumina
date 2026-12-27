@@ -1,0 +1,18 @@
+// vector arithmetic and the vector built-ins
+let a = (3, 4)
+let b = (1, 2)
+let p = (1, 2, 3)
+
+print(a + b, a - b, a * 2, 2 * a, a / 2, -a)
+print(a == (3, 4), a != b, p + (1, 1, 1), p * 2)
+print(length(a), distance(a, b), normalize(a), dot(a, b), angle((1, 0), (0, 1)))
+print(length(p), dot(p, p), normalize((0, 0, 5)))
+a += b
+a -= (1, 1)
+a.x += 10
+a.y = 0
+print(a, (a + b).x, mid(a))
+
+fn mid(v: Vec2) {
+  return v.x / 2
+}

@@ -1,0 +1,2 @@
+// expect: 'every' interval must be greater than 0
+every 0ms { print(1) }

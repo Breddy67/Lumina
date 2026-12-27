@@ -1,0 +1,12 @@
+[OK] No issues found.
+InitWindow(800, 600, "Lumina")
+[12, 6] [(0, 0), (1, 9)] 12 (1, 9)
+  [0] DrawText("10", 0, 0, 20, #ffffffff)
+1 [1, 2] false true
+  [1] DrawText("20", 0, 0, 20, #ffffffff)
+2 [2, 4] true true
+  [2] DrawText("30", 0, 0, 20, #ffffffff)
+3 [3, 6] false true
+  [3] DrawText("40", 0, 0, 20, #ffffffff)
+4 [4, 8] false true
+CloseWindow()

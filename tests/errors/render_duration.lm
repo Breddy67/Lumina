@@ -1,0 +1,2 @@
+// expect: 'duration' is required when mode is render
+config { mode = render }

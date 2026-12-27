@@ -1,200 +1,147 @@
-# lumina/predefined.py
-"""Predefined functions and variables for Lumina."""
+"""Built-in functions, variables and shapes, with their types and C code."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Callable, Dict, Any, Tuple
-from lumina_types import Typ, TNum, TBool, TStr, TColor, TTime, TTuple, TArray, TVoid, TAny, TShape
+from typing import Callable, Dict, List, Tuple
+
+from .lumina_types import (BOOL, COLOR, NUM, STR, TEXTURE, VEC2, VEC3, VOID,
+                           TArray, Typ)
+
+Emit = Callable[[List[str], List[Typ]], str]
 
 
 @dataclass
-class Entry:
-    """Predefined function entry."""
+class Builtin:
     name: str
-    arity: Optional[int]  # None for variadic
-    ret: Typ
-    arg_types: Optional[List[Typ]]
-    impl: Optional[Callable[[List[str]], str]]
-    allowed_named: Optional[List[str]]
-    kind: str  # "Function" or "Constructor"
+    sigs: List[Tuple[List[Typ], Typ]]  # accepted (parameter types, return type) pairs
+    emit: Emit
+    doc: str = ""
 
 
-def fmt1(f: str, args: List[str]) -> str:
-    return f % (args[0],)
+def _vec(prefix: str) -> Emit:
+    """Pick the raymath Vector2*/Vector3* function by the first argument's type."""
+    def emit(a: List[str], t: List[Typ]) -> str:
+        return f"Vector{getattr(t[0], 'n', 2)}{prefix}({', '.join(a)})"
+    return emit
 
 
-def fmt2(f: str, args: List[str]) -> str:
-    return f % (args[0], args[1])
+def _c(fmt: str) -> Emit:
+    return lambda a, t: fmt.format(*a)
 
 
-def fmt3(f: str, args: List[str]) -> str:
-    return f % (args[0], args[1], args[2])
+def _math1(name: str, cfn: str) -> Builtin:
+    return Builtin(name, [([NUM], NUM)], _c(cfn + "({0})"))
 
 
-def functions() -> List[Entry]:
-    """Get the list of predefined functions."""
-    return [
-        # Math
-        Entry("sin", 1, TNum(), [TNum()], lambda a: f"sinf({a[0]})", None, "Function"),
-        Entry("cos", 1, TNum(), [TNum()], lambda a: f"cosf({a[0]})", None, "Function"),
-        Entry("tan", 1, TNum(), [TNum()], lambda a: f"tanf({a[0]})", None, "Function"),
-        Entry("asin", 1, TNum(), [TNum()], lambda a: f"asinf({a[0]})", None, "Function"),
-        Entry("acos", 1, TNum(), [TNum()], lambda a: f"acosf({a[0]})", None, "Function"),
-        Entry("atan", 1, TNum(), [TNum()], lambda a: f"atanf({a[0]})", None, "Function"),
-        Entry("atan2", 2, TNum(), [TNum(), TNum()], lambda a: f"atan2f({a[0]}, {a[1]})", None, "Function"),
-        Entry("sqrt", 1, TNum(), [TNum()], lambda a: f"sqrtf({a[0]})", None, "Function"),
-        Entry("pow", 2, TNum(), [TNum(), TNum()], lambda a: f"powf({a[0]}, {a[1]})", None, "Function"),
-        Entry("abs", 1, TNum(), [TNum()], lambda a: f"fabsf({a[0]})", None, "Function"),
-        Entry("floor", 1, TNum(), [TNum()], lambda a: f"floorf({a[0]})", None, "Function"),
-        Entry("ceil", 1, TNum(), [TNum()], lambda a: f"ceilf({a[0]})", None, "Function"),
-        Entry("round", 1, TNum(), [TNum()], lambda a: f"roundf({a[0]})", None, "Function"),
-        Entry("min", 2, TNum(), [TNum(), TNum()], lambda a: f"fminf({a[0]}, {a[1]})", None, "Function"),
-        Entry("max", 2, TNum(), [TNum(), TNum()], lambda a: f"fmaxf({a[0]}, {a[1]})", None, "Function"),
-        Entry("clamp", 3, TNum(), [TNum(), TNum(), TNum()], lambda a: f"Clamp({a[0]}, {a[1]}, {a[2]})", None, "Function"),
-        Entry("lerp", 3, TNum(), [TNum(), TNum(), TNum()], lambda a: f"Lerp({a[0]}, {a[1]}, {a[2]})", None, "Function"),
-        Entry("map", 5, TNum(), [TNum(), TNum(), TNum(), TNum(), TNum()],
-              lambda a: f"Remap({a[0]}, {a[1]}, {a[2]}, {a[3]}, {a[4]})", None, "Function"),
-        Entry("random", None, TNum(), None,
-              lambda a: ("GetRandomValue(0, 100)" if not a else
-                        f"GetRandomValue(0, (int)({a[0]}))" if len(a) == 1 else
-                        f"GetRandomValue((int)({a[0]}), (int)({a[1]}))"),
-              None, "Function"),
-        Entry("range", 2, TArray(TNum()), [TNum(), TNum()],
-              lambda a: f"range({a[0]}, {a[1]})", None, "Function"),
-        Entry("noise", 1, TNum(), [TNum()],
-              lambda a: f"lumen_noise({a[0]})", None, "Function"),
-        Entry("noise2", 2, TNum(), [TNum(), TNum()],
-              lambda a: f"lumen_noise2({a[0]}, {a[1]})", None, "Function"),
+def _random(a: List[str], t: List[Typ]) -> str:
+    if not a:
+        return "rt_random01()"
+    if len(a) == 1:
+        return f"(float)GetRandomValue(0, (int)({a[0]}))"
+    return f"(float)GetRandomValue((int)({a[0]}), (int)({a[1]}))"
 
-        # Vector helpers
-        Entry("length", 1, TNum(), [TAny()],
-              lambda a: f"Vector2Length({a[0]})", None, "Function"),
-        Entry("distance", 2, TNum(), [TAny(), TAny()],
-              lambda a: f"Vector2Distance({a[0]}, {a[1]})", None, "Function"),
-        Entry("normalize", 1, TAny(), [TAny()],
-              lambda a: f"Vector2Normalize({a[0]})", None, "Function"),
-        Entry("dot", 2, TNum(), [TAny(), TAny()],
-              lambda a: f"Vector2DotProduct({a[0]}, {a[1]})", None, "Function"),
-        Entry("angle", 2, TNum(), [TAny(), TAny()],
-              lambda a: f"Vector2Angle({a[0]}, {a[1]})", None, "Function"),
 
-        # Keyboard input
-        Entry("is_key_pressed", 1, TBool(), [TStr()],
-              lambda a: f"IsKeyPressed(key_from_name({a[0]}))", None, "Function"),
-        Entry("is_key_down", 1, TBool(), [TStr()],
-              lambda a: f"IsKeyDown(key_from_name({a[0]}))", None, "Function"),
-        Entry("is_key_released", 1, TBool(), [TStr()],
-              lambda a: f"IsKeyReleased(key_from_name({a[0]}))", None, "Function"),
-        Entry("is_key_up", 1, TBool(), [TStr()],
-              lambda a: f"IsKeyUp(key_from_name({a[0]}))", None, "Function"),
-        Entry("get_char_pressed", 0, TNum(), [],
-              lambda a: "GetCharPressed()", None, "Function"),
+def _push(a: List[str], t: List[Typ]) -> str:
+    elem = t[0].elem if isinstance(t[0], TArray) else NUM
+    suffix = {NUM: "f", VEC2: "v2", VEC3: "v3"}.get(elem, "f")
+    return f"rt_push_{suffix}({a[0]}, {a[1]})"
 
-        # Mouse input
-        Entry("mouse_clicked", 0, TBool(), [],
-              lambda a: "IsMouseButtonPressed(MOUSE_BUTTON_LEFT)", None, "Function"),
-        Entry("mouse_down", 0, TBool(), [],
-              lambda a: "IsMouseButtonDown(MOUSE_BUTTON_LEFT)", None, "Function"),
-        Entry("mouse_released", 0, TBool(), [],
-              lambda a: "IsMouseButtonReleased(MOUSE_BUTTON_LEFT)", None, "Function"),
-        Entry("is_mouse_button_pressed", 1, TBool(), [TNum()],
-              lambda a: f"IsMouseButtonPressed((int)({a[0]}))", None, "Function"),
-        Entry("is_mouse_button_down", 1, TBool(), [TNum()],
-              lambda a: f"IsMouseButtonDown((int)({a[0]}))", None, "Function"),
-        Entry("is_mouse_button_released", 1, TBool(), [TNum()],
-              lambda a: f"IsMouseButtonReleased((int)({a[0]}))", None, "Function"),
-        Entry("get_mouse_x", 0, TNum(), [],
-              lambda a: "(float)GetMouseX()", None, "Function"),
-        Entry("get_mouse_y", 0, TNum(), [],
-              lambda a: "(float)GetMouseY()", None, "Function"),
-        Entry("get_mouse_position", 0, TAny(), [],
-              lambda a: "GetMousePosition()", None, "Function"),
-        Entry("get_mouse_wheel", 0, TNum(), [],
-              lambda a: "GetMouseWheelMove()", None, "Function"),
-        Entry("get_fps", 0, TNum(), [],
-              lambda a: "(float)GetFPS()", None, "Function"),
-        Entry("get_screen_width", 0, TNum(), [],
-              lambda a: "(float)GetScreenWidth()", None, "Function"),
-        Entry("get_screen_height", 0, TNum(), [],
-              lambda a: "(float)GetScreenHeight()", None, "Function"),
 
-        # Drawing constructors
-        Entry("Circle", 2, TShape(), None, None, ["color"], "Constructor"),
-        Entry("Rect", 3, TShape(), None, None, ["color"], "Constructor"),
-        Entry("Line", 2, TShape(), None, None, ["color", "thickness"], "Constructor"),
-        Entry("Triangle", 3, TShape(), None, None, ["color"], "Constructor"),
-        Entry("Arc", 4, TShape(), None, None, ["color"], "Constructor"),
-        Entry("Pixel", 1, TShape(), None, None, ["color"], "Constructor"),
-        Entry("Text", 2, TShape(), [TStr(), TTuple([TNum(), TNum()])],
-              None, ["color", "size", "font"], "Constructor"),
-        Entry("Sprite", 2, TShape(), None, None, ["color", "scale", "rotation"], "Constructor"),
+def _clear(a: List[str], t: List[Typ]) -> str:
+    return f"ClearBackground({a[0]})" if a else "ClearBackground(RT_BACKGROUND)"
 
-        # IO utilities
-        Entry("print", None, TVoid(), None,
-              lambda a: f"printf(\"{' '.join(['%g'] * len(a))}\\n\", {', '.join(a)})",
-              None, "Function"),
-        Entry("clear", None, TVoid(), None,
-              lambda a: "ClearBackground(BLACK)" if not a else f"ClearBackground({a[0]})",
-              None, "Function"),
-        Entry("str", 1, TStr(), [TNum()],
-              lambda a: f"to_string({a[0]})", None, "Function"),
-        Entry("push", 2, TVoid(), [TArray(TNum()), TNum()],
-              lambda a: f"push({a[0]}, {a[1]})", None, "Function"),
-    ]
+
+def _key(fn: str) -> Builtin:
+    return Builtin(fn, [([STR], BOOL)], _c(f"{''.join(w.capitalize() for w in fn.split('_'))}(rt_key({{0}}))"))
+
+
+VEC_ARGS = [VEC2, VEC3]
+
+BUILTINS: Dict[str, Builtin] = {b.name: b for b in [
+    *[_math1(n, c) for n, c in [("sin", "sinf"), ("cos", "cosf"), ("tan", "tanf"), ("asin", "asinf"),
+                                ("acos", "acosf"), ("atan", "atanf"), ("sqrt", "sqrtf"), ("abs", "fabsf"),
+                                ("floor", "floorf"), ("ceil", "ceilf"), ("round", "roundf")]],
+    Builtin("atan2", [([NUM, NUM], NUM)], _c("atan2f({0}, {1})")),
+    Builtin("pow", [([NUM, NUM], NUM)], _c("powf({0}, {1})")),
+    Builtin("min", [([NUM, NUM], NUM)], _c("fminf({0}, {1})")),
+    Builtin("max", [([NUM, NUM], NUM)], _c("fmaxf({0}, {1})")),
+    Builtin("clamp", [([NUM, NUM, NUM], NUM)], _c("Clamp({0}, {1}, {2})")),
+    Builtin("lerp", [([NUM, NUM, NUM], NUM)], _c("Lerp({0}, {1}, {2})")),
+    Builtin("map", [([NUM] * 5, NUM)], _c("Remap({0}, {1}, {2}, {3}, {4})")),
+    Builtin("random", [([], NUM), ([NUM], NUM), ([NUM, NUM], NUM)], _random),
+    Builtin("noise", [([NUM], NUM)], _c("rt_noise2({0}, 0.0f)")),
+    Builtin("noise2", [([NUM, NUM], NUM)], _c("rt_noise2({0}, {1})")),
+    Builtin("range", [([NUM, NUM], TArray(NUM))], _c("rt_range({0}, {1})")),
+    Builtin("length", [([v], NUM) for v in VEC_ARGS], _vec("Length")),
+    Builtin("distance", [([v, v], NUM) for v in VEC_ARGS], _vec("Distance")),
+    Builtin("normalize", [([v], v) for v in VEC_ARGS], _vec("Normalize")),
+    Builtin("dot", [([v, v], NUM) for v in VEC_ARGS], _vec("DotProduct")),
+    Builtin("angle", [([v, v], NUM) for v in VEC_ARGS], _vec("Angle")),
+    _key("is_key_pressed"), _key("is_key_down"), _key("is_key_released"), _key("is_key_up"),
+    Builtin("get_char_pressed", [([], NUM)], _c("(float)GetCharPressed()")),
+    Builtin("mouse_clicked", [([], BOOL)], _c("IsMouseButtonPressed(MOUSE_BUTTON_LEFT)")),
+    Builtin("mouse_down", [([], BOOL)], _c("IsMouseButtonDown(MOUSE_BUTTON_LEFT)")),
+    Builtin("mouse_released", [([], BOOL)], _c("IsMouseButtonReleased(MOUSE_BUTTON_LEFT)")),
+    Builtin("is_mouse_button_pressed", [([NUM], BOOL)], _c("IsMouseButtonPressed((int)({0}))")),
+    Builtin("is_mouse_button_down", [([NUM], BOOL)], _c("IsMouseButtonDown((int)({0}))")),
+    Builtin("is_mouse_button_released", [([NUM], BOOL)], _c("IsMouseButtonReleased((int)({0}))")),
+    Builtin("get_mouse_x", [([], NUM)], _c("(float)GetMouseX()")),
+    Builtin("get_mouse_y", [([], NUM)], _c("(float)GetMouseY()")),
+    Builtin("get_mouse_position", [([], VEC2)], _c("GetMousePosition()")),
+    Builtin("get_mouse_wheel", [([], NUM)], _c("GetMouseWheelMove()")),
+    Builtin("get_fps", [([], NUM)], _c("(float)GetFPS()")),
+    Builtin("get_screen_width", [([], NUM)], _c("(float)GetScreenWidth()")),
+    Builtin("get_screen_height", [([], NUM)], _c("(float)GetScreenHeight()")),
+    Builtin("clear", [([], VOID), ([COLOR], VOID)], _clear),
+    Builtin("str", [([NUM], STR)], _c("rt_str({0})")),
+    Builtin("push", [([TArray(e), e], VOID) for e in (NUM, VEC2, VEC3)], _push),
+    Builtin("load_texture", [([STR], TEXTURE)], _c("rt_load_texture({0})")),
+    # print(...) takes any number of printable values; checker and codegen handle it.
+    Builtin("print", [], lambda a, t: ""),
+]}
+
+# name -> (C expression, type)
+VARIABLES: Dict[str, Tuple[str, Typ]] = {
+    "pi": ("PI", NUM),
+    "tau": ("(2.0f * PI)", NUM),
+    "time": ("rt_time", NUM),
+    "dt": ("rt_dt", NUM),
+    "mouse": ("GetMousePosition()", VEC2),
+    "width": ("(float)RT_WIDTH()", NUM),
+    "height": ("(float)RT_HEIGHT()", NUM),
+    "MOUSE_LEFT": ("(float)MOUSE_BUTTON_LEFT", NUM),
+    "MOUSE_RIGHT": ("(float)MOUSE_BUTTON_RIGHT", NUM),
+    "MOUSE_MIDDLE": ("(float)MOUSE_BUTTON_MIDDLE", NUM),
+}
 
 
 @dataclass
-class VarEntry:
-    """Predefined variable entry."""
-    vname: str
-    vexpr: str
-    vtype: Optional[Typ]
+class Shape:
+    params: List[Typ]
+    named: Dict[str, Tuple[Typ, str]]  # name -> (type, default C value)
+    emit: Callable[[List[str], Dict[str, str]], str]
 
 
-def vars() -> List[VarEntry]:
-    """Get the list of predefined variables."""
-    return [
-        VarEntry("pi", "PI", TNum()),
-        VarEntry("tau", "(2.0f * PI)", TNum()),
-        VarEntry("dt", "dt", TNum()),
-        VarEntry("time", "sim_time", TNum()),
-        VarEntry("mouse", "GetMousePosition()", TTuple([TNum(), TNum()])),
-        VarEntry("MOUSE_LEFT", "MOUSE_BUTTON_LEFT", TNum()),
-        VarEntry("MOUSE_RIGHT", "MOUSE_BUTTON_RIGHT", TNum()),
-        VarEntry("MOUSE_MIDDLE", "MOUSE_BUTTON_MIDDLE", TNum()),
-        VarEntry("width", "WIDTH", TNum()),
-        VarEntry("height", "HEIGHT", TNum()),
-    ]
+def _named(**extra: Tuple[Typ, str]) -> Dict[str, Tuple[Typ, str]]:
+    return {"color": (COLOR, "WHITE"), **extra}
 
 
-def find(name: str) -> Optional[Entry]:
-    """Find a predefined function by name."""
-    for e in functions():
-        if e.name == name:
-            return e
-    return None
+SHAPES: Dict[str, Shape] = {
+    "Circle": Shape([VEC2, NUM], _named(), lambda a, n: f"DrawCircleV({a[0]}, {a[1]}, {n['color']})"),
+    "Rect": Shape([VEC2, NUM, NUM], _named(),
+                  lambda a, n: f"DrawRectangleV({a[0]}, (Vector2){{ {a[1]}, {a[2]} }}, {n['color']})"),
+    "Line": Shape([VEC2, VEC2], _named(thickness=(NUM, "1.0f")),
+                  lambda a, n: f"DrawLineEx({a[0]}, {a[1]}, {n['thickness']}, {n['color']})"),
+    "Triangle": Shape([VEC2, VEC2, VEC2], _named(),
+                      lambda a, n: f"rt_triangle({a[0]}, {a[1]}, {a[2]}, {n['color']})"),
+    "Arc": Shape([VEC2, NUM, NUM, NUM], _named(),
+                 lambda a, n: f"DrawCircleSector({a[0]}, {a[1]}, {a[2]}, {a[3]}, 36, {n['color']})"),
+    "Text": Shape([STR, VEC2], _named(size=(NUM, "20.0f")),
+                  lambda a, n: f"rt_text({a[0]}, {a[1]}, {n['size']}, {n['color']})"),
+    "Pixel": Shape([VEC2], _named(), lambda a, n: f"DrawPixelV({a[0]}, {n['color']})"),
+    "Sprite": Shape([TEXTURE, VEC2], _named(scale=(NUM, "1.0f"), rotation=(NUM, "0.0f")),
+                    lambda a, n: f"DrawTextureEx({a[0]}, {a[1]}, {n['rotation']}, {n['scale']}, {n['color']})"),
+}
 
-
-def var_expr(name: str) -> Optional[str]:
-    """Get the expression for a predefined variable."""
-    for v in vars():
-        if v.vname == name:
-            return v.vexpr
-    return None
-
-
-def var_type(name: str) -> Optional[Typ]:
-    """Get the type of a predefined variable."""
-    for v in vars():
-        if v.vname == name:
-            return v.vtype
-    return None
-
-
-def builtin_arities() -> List[Tuple[str, Optional[int]]]:
-    """Get the arities of all predefined functions."""
-    return [(e.name, e.arity) for e in functions()]
-
-
-def builtin_names() -> List[str]:
-    """Get the names of all predefined functions."""
-    return [e.name for e in functions()]
+KEY_NAMES = (["space", "enter", "escape", "tab", "backspace", "left", "right", "up", "down",
+              "shift", "control", "alt"] + [chr(c) for c in range(ord("a"), ord("z") + 1)]
+             + [str(d) for d in range(10)])

@@ -1,0 +1,2 @@
+// expect: can't open module 'nope.lm'
+import nope from "nope.lm"

@@ -1,0 +1,2 @@
+// expect: 'p' is declared Vec2 but its value is Num
+let p: Vec2 = 5

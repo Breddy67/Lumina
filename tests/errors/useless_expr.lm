@@ -1,0 +1,3 @@
+// expect: this expression does nothing
+let x = 1
+loop { x + 1 }

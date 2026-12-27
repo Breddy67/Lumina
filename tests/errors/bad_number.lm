@@ -1,0 +1,2 @@
+// expect: Invalid number '5se'
+let t = 5sec

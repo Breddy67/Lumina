@@ -1,0 +1,3 @@
+// expect: argument 1 ('v') of 'f' must be Vec2, got Num
+fn f(v: Vec2) { return v.x }
+print(f(1))

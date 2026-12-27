@@ -1,0 +1,48 @@
+// typed params, inferred return types, recursion, globals inside functions
+let speed = 3
+
+fn mid(a: Vec2, b: Vec2) {
+  return (a + b) / 2
+}
+fn fact(n) {
+  if (n <= 1) {
+    return 1
+  }
+  return n * fact(n - 1)
+}
+fn is_big(n) {
+  return n > speed
+}
+fn label(flag: Bool) {
+  if (flag) {
+    return "on"
+  }
+  return "off"
+}
+fn uses_later() {
+  return later() + 1
+}
+fn later() {
+  return speed * 10
+}
+fn falls_off(n) {
+  if (n > 0) {
+    return n
+  }
+}
+fn branch(pos: Vec2, len, depth) {
+  let tip = pos + (0, -len)
+  draw Line(pos, tip)
+  if (depth > 0) {
+    branch(tip, len / 2, depth - 1)
+  }
+}
+
+print(mid((0, 0), (10, 4)), fact(5), is_big(5), label(true), label(false))
+print(uses_later(), falls_off(-2), falls_off(4))
+speed = 1
+print(is_big(2))
+
+loop {
+  branch((100, 100), 40, 2)
+}

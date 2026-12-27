@@ -1,0 +1,2 @@
+// expect: load_texture can only be used in a top-level let
+loop { let t = load_texture("a.png") }

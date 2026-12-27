@@ -1,0 +1,9 @@
+[OK] No issues found.
+InitWindow(32, 24, "Lumina")
+  [0] ClearBackground(#0f0f19ff)
+0.25 0.25 32 24
+  [0] DrawCircleV((16, 12), 4, #ffffffff)
+  [1] ClearBackground(#0f0f19ff)
+0.5 0.25 32 24
+  [1] DrawCircleV((16, 12), 4, #ffffffff)
+CloseWindow()

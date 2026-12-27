@@ -1,0 +1,13 @@
+// needs: ffmpeg. render mode writes frames to a video instead of opening a window
+config {
+  width = 32
+  height = 24
+  fps = 4
+  mode = render
+  duration = 0.5s
+}
+loop {
+  clear()
+  print(time, dt, width, height)
+  draw Circle((16, 12), 4)
+}

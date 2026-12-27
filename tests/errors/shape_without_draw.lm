@@ -1,0 +1,2 @@
+// expect: Circle(...) is a shape
+loop { Circle((1, 2), 3) }

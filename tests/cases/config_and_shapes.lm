@@ -1,0 +1,22 @@
+// config keys, clear() and every shape with its options
+config {
+  width = 320
+  height = 240
+  fps = 30
+  title = "Shapes"
+  background = #102030
+}
+
+loop {
+  clear()
+  draw Circle((10, 20), 5, color=#ff0000)
+  draw Rect((1, 2), 30, 40, color=#00ff00)
+  draw Line((0, 0), (5, 5))
+  draw Line((0, 0), (5, 5), color=#ffffff, thickness=3)
+  draw Triangle((0, 0), (10, 0), (5, 8), color=#0000ff)
+  draw Arc((50, 50), 20, 0, 90, color=#ff00ff)
+  draw Text("hello", (3, 4), color=#ffff00, size=24)
+  draw Text("small", (3.7, 4.2))
+  draw Pixel((1, 1), color=#ff000080)
+  clear(#000000)
+}

@@ -1,0 +1,2 @@
+// expect: argument 2 of Circle must be Num, got Vec2
+loop { draw Circle((1, 2), (3, 4)) }

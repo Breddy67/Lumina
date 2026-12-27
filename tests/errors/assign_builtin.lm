@@ -1,0 +1,2 @@
+// expect: built-ins can't be assigned
+time = 5

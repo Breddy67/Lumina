@@ -1,0 +1,20 @@
+// shadowing reads the outer value, loop blocks run in order, top-level code runs once
+let x = 1
+print("setup", x)
+
+fn f(x) {
+  let y = x + 1
+  return y
+}
+
+loop {
+  let x = x + 10
+  print("first loop", x, f(x))
+  if (x > 0) {
+    let x = x * 2
+    print("inner", x)
+  }
+}
+loop {
+  print("second loop", x)
+}

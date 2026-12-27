@@ -1,0 +1,8 @@
+// import a module and use its variables and functions
+import geo from "_geo.lm"
+
+let unit = 2
+print(geo.unit, geo.name, geo.scale((1, 2)), unit)
+geo.grow()
+geo.unit += 5
+print(geo.unit, geo.scale((1, 0)).x)

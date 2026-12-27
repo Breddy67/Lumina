@@ -1,0 +1,2 @@
+// expect: unknown key name "spacebar"
+loop { if (is_key_down("spacebar")) { print(1) } }

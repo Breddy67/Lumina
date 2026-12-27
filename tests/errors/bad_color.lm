@@ -1,0 +1,2 @@
+// expect: Invalid color literal
+let c = #ff00

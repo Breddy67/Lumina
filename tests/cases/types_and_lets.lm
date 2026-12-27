@@ -1,0 +1,21 @@
+// every type, annotations and time literals
+let a = 1.5
+let b: Bool = true
+let s: Str = "hi \"there\" \\ ok"
+let c: Color = #ff000080
+let c6 = #00ff00
+let v: Vec2 = (1, 2)
+let v3: Vec3 = (1, 2, 3)
+let t: (Num, Num) = (5, 6)
+let xs = [1, 2, 3]
+let pts: [Vec2] = [(1, 2), (3, 4)]
+let empty: [Vec3] = []
+let none = []
+let secs = 2s
+let half = 500ms
+let frac = 0.25s
+
+print(a, b, s, c, c6)
+print(v, v3, t, v.x, v3.z, v[1])
+print(xs, pts, empty, none, xs[2])
+print(secs, half, frac)

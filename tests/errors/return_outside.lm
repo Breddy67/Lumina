@@ -1,0 +1,2 @@
+// expect: 'return' can only be used inside a function
+loop { return 1 }

@@ -1,0 +1,19 @@
+0 error(s), 2 warning(s)
+
+[WARNING] line 11, loop block — variable 'x' shadows an existing binding
+[WARNING] line 14, loop block — variable 'x' shadows an existing binding
+InitWindow(800, 600, "Lumina")
+setup 1
+first loop 11 12
+inner 22
+second loop 1
+first loop 11 12
+inner 22
+second loop 1
+first loop 11 12
+inner 22
+second loop 1
+first loop 11 12
+inner 22
+second loop 1
+CloseWindow()

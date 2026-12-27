@@ -1,0 +1,7 @@
+// math built-ins (random uses the stub's fixed seed)
+print(sin(0), cos(0), tan(0), asin(1), acos(1), atan(1), atan2(1, 1))
+print(sqrt(16), pow(2, 10), abs(-3), floor(1.7), ceil(1.2), round(2.5))
+print(min(3, 4), max(3, 4), clamp(12, 0, 10), lerp(0, 10, 0.25), map(5, 0, 10, 100, 200))
+print(random(), random(10), random(5, 6))
+print(noise(0), noise2(0.5, 0.5), noise2(1.5, 2.25))
+print(pi, tau)

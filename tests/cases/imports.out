@@ -1,0 +1,5 @@
+[OK] No issues found.
+InitWindow(800, 600, "Lumina")
+10 geo (10, 20) 2
+16 16
+CloseWindow()

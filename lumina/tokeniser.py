@@ -1,15 +1,13 @@
-# lumina/tokeniser.py
 """Tokeniser for the Lumina language."""
 
 from dataclasses import dataclass
-from typing import List, Tuple, Optional, Callable
 from enum import Enum, auto
+from typing import List
 
-from lumina_utils import is_alpha, is_digit, is_alphanum, explode
+from .errors import LuminaError
 
 
 class TokenKind(Enum):
-    """Token kinds."""
     LET = auto()
     IMPORT = auto()
     FROM = auto()
@@ -24,6 +22,9 @@ class TokenKind(Enum):
     EVERY = auto()
     FN = auto()
     RETURN = auto()
+    AND = auto()
+    OR = auto()
+    NOT = auto()
     NUMBER = auto()
     TIME = auto()
     STRING = auto()
@@ -40,9 +41,6 @@ class TokenKind(Enum):
     GREATER = auto()
     LESS_EQ = auto()
     GREATER_EQ = auto()
-    AND = auto()
-    NOT = auto()
-    OR = auto()
     EQ = auto()
     PLUS_EQ = auto()
     MINUS_EQ = auto()
@@ -55,12 +53,11 @@ class TokenKind(Enum):
     COMMA = auto()
     COLON = auto()
     DOT = auto()
-    NEWLINE = auto()
+    EOF = auto()
 
 
 @dataclass
 class Pos:
-    """Source position."""
     line: int
     col: int
 
@@ -70,255 +67,122 @@ class Pos:
 
 @dataclass
 class Token:
-    """A token."""
     kind: TokenKind
-    value: str
     text: str
     pos: Pos
 
 
-def token_to_str(kind: TokenKind) -> str:
-    """Convert token kind to string."""
-    mapping = {
-        TokenKind.LET: "LET",
-        TokenKind.IMPORT: "IMPORT",
-        TokenKind.FROM: "FROM",
-        TokenKind.CONFIG: "CONFIG",
-        TokenKind.LOOP: "LOOP",
-        TokenKind.DRAW: "DRAW",
-        TokenKind.IF: "IF",
-        TokenKind.ELSE: "ELSE",
-        TokenKind.FOR: "FOR",
-        TokenKind.IN: "IN",
-        TokenKind.ON: "ON",
-        TokenKind.EVERY: "EVERY",
-        TokenKind.FN: "FN",
-        TokenKind.RETURN: "RETURN",
-        TokenKind.NUMBER: "NUMBER",
-        TokenKind.TIME: "TIME",
-        TokenKind.STRING: "STRING",
-        TokenKind.BOOL: "BOOL",
-        TokenKind.COLOR: "COLOR",
-        TokenKind.IDENT: "IDENT",
-        TokenKind.PLUS: "PLUS",
-        TokenKind.MINUS: "MINUS",
-        TokenKind.STAR: "STAR",
-        TokenKind.SLASH: "SLASH",
-        TokenKind.EQ_EQ: "EQ_EQ",
-        TokenKind.NOT_EQ: "NOT_EQ",
-        TokenKind.LESS: "LESS",
-        TokenKind.GREATER: "GREATER",
-        TokenKind.LESS_EQ: "LESS_EQ",
-        TokenKind.GREATER_EQ: "GREATER_EQ",
-        TokenKind.AND: "AND",
-        TokenKind.NOT: "NOT",
-        TokenKind.OR: "OR",
-        TokenKind.EQ: "EQ",
-        TokenKind.PLUS_EQ: "PLUS_EQ",
-        TokenKind.MINUS_EQ: "MINUS_EQ",
-        TokenKind.LPAREN: "LPAREN",
-        TokenKind.RPAREN: "RPAREN",
-        TokenKind.LBRACE: "LBRACE",
-        TokenKind.RBRACE: "RBRACE",
-        TokenKind.LBRACKET: "LBRACKET",
-        TokenKind.RBRACKET: "RBRACKET",
-        TokenKind.COMMA: "COMMA",
-        TokenKind.COLON: "COLON",
-        TokenKind.DOT: "DOT",
-        TokenKind.NEWLINE: "NEWLINE",
-    }
-    return mapping.get(kind, "UNKNOWN")
+KEYWORDS = {
+    "let": TokenKind.LET, "import": TokenKind.IMPORT, "from": TokenKind.FROM,
+    "config": TokenKind.CONFIG, "loop": TokenKind.LOOP, "draw": TokenKind.DRAW,
+    "if": TokenKind.IF, "else": TokenKind.ELSE, "for": TokenKind.FOR,
+    "in": TokenKind.IN, "on": TokenKind.ON, "every": TokenKind.EVERY,
+    "fn": TokenKind.FN, "return": TokenKind.RETURN, "and": TokenKind.AND,
+    "or": TokenKind.OR, "not": TokenKind.NOT,
+    "true": TokenKind.BOOL, "false": TokenKind.BOOL,
+}
+
+TWO_CHAR = {
+    "+=": TokenKind.PLUS_EQ, "-=": TokenKind.MINUS_EQ, "==": TokenKind.EQ_EQ,
+    "!=": TokenKind.NOT_EQ, "<=": TokenKind.LESS_EQ, ">=": TokenKind.GREATER_EQ,
+}
+
+ONE_CHAR = {
+    "=": TokenKind.EQ, "+": TokenKind.PLUS, "-": TokenKind.MINUS, "*": TokenKind.STAR,
+    "/": TokenKind.SLASH, "<": TokenKind.LESS, ">": TokenKind.GREATER, "!": TokenKind.NOT,
+    "(": TokenKind.LPAREN, ")": TokenKind.RPAREN, "{": TokenKind.LBRACE,
+    "}": TokenKind.RBRACE, "[": TokenKind.LBRACKET, "]": TokenKind.RBRACKET,
+    ",": TokenKind.COMMA, ":": TokenKind.COLON, ".": TokenKind.DOT,
+}
+
+HEX = set("0123456789abcdefABCDEF")
+ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+
+
+def _ident_start(c: str) -> bool:
+    return c.isascii() and (c.isalpha() or c == "_")
+
+
+def _ident_char(c: str) -> bool:
+    return c.isascii() and (c.isalnum() or c == "_")
+
+
+def tokenise(src: str) -> List[Token]:
+    """Split source text into tokens. Newlines are not significant."""
+    tokens: List[Token] = []
+    i, line, line_start, n = 0, 1, 0, len(src)
+
+    def err(msg: str, at: int):
+        raise LuminaError("Tokenization error", f"{msg} at {Pos(line, at - line_start + 1)}")
+
+    while i < n:
+        c, start = src[i], i
+        pos = Pos(line, i - line_start + 1)
+
+        if c == "\n":
+            i += 1
+            line, line_start = line + 1, i
+        elif c in " \t\r":
+            i += 1
+        elif src.startswith("//", i):
+            while i < n and src[i] != "\n":
+                i += 1
+        elif src[i:i + 2] in TWO_CHAR:
+            tokens.append(Token(TWO_CHAR[src[i:i + 2]], src[i:i + 2], pos))
+            i += 2
+        elif c in ONE_CHAR:
+            tokens.append(Token(ONE_CHAR[c], c, pos))
+            i += 1
+        elif c == "#":
+            i += 1
+            while i < n and src[i] in HEX:
+                i += 1
+            if i - start - 1 not in (6, 8) or (i < n and _ident_char(src[i])):
+                err("Invalid color literal (use #rrggbb or #rrggbbaa)", start)
+            tokens.append(Token(TokenKind.COLOR, src[start:i], pos))
+        elif c == '"':
+            i += 1
+            chars = []
+            while i < n and src[i] not in '"\n':
+                if src[i] == "\\":
+                    esc = src[i + 1] if i + 1 < n else ""
+                    if esc not in ESCAPES:
+                        err("Unknown escape in string (use \\\" \\\\ \\n or \\t)", i)
+                    chars.append(ESCAPES[esc])
+                    i += 2
+                else:
+                    chars.append(src[i])
+                    i += 1
+            if i >= n or src[i] != '"':
+                err("Unterminated string", start)
+            i += 1
+            tokens.append(Token(TokenKind.STRING, "".join(chars), pos))
+        elif _ident_start(c):
+            while i < n and _ident_char(src[i]):
+                i += 1
+            word = src[start:i]
+            tokens.append(Token(KEYWORDS.get(word, TokenKind.IDENT), word, pos))
+        elif c.isascii() and c.isdigit():
+            while i < n and src[i].isdigit():
+                i += 1
+            if i + 1 < n and src[i] == "." and src[i + 1].isdigit():
+                i += 1
+                while i < n and src[i].isdigit():
+                    i += 1
+            kind = TokenKind.NUMBER
+            if src.startswith("ms", i):
+                i, kind = i + 2, TokenKind.TIME
+            elif i < n and src[i] == "s":
+                i, kind = i + 1, TokenKind.TIME
+            if i < n and _ident_char(src[i]):
+                err(f"Invalid number '{src[start:i + 1]}'", start)
+            tokens.append(Token(kind, src[start:i], pos))
+        else:
+            err(f"Unexpected character '{c}'", start)
+
+    tokens.append(Token(TokenKind.EOF, "", Pos(line, i - line_start + 1)))
+    return tokens
 
 
 def print_token(t: Token) -> str:
-    """Pretty print a token."""
-    return f"{token_to_str(t.kind)}({t.text}) {t.value} [{t.pos}]"
-
-
-def print_tokens(ts: List[Token]) -> str:
-    """Pretty print a list of tokens."""
-    return '\n'.join(print_token(t) for t in ts)
-
-
-def take_while(chars: List[str], predicate: Callable[[str], bool]) -> Tuple[str, List[str]]:
-    """Take characters while predicate holds."""
-    result = []
-    i = 0
-    while i < len(chars) and predicate(chars[i]):
-        result.append(chars[i])
-        i += 1
-    return ''.join(result), chars[i:]
-
-
-def is_hex(c: str) -> bool:
-    """Check if character is a hex digit."""
-    return ('0' <= c <= '9') or ('a' <= c <= 'f') or ('A' <= c <= 'F')
-
-
-def mk_token(kind: TokenKind, text: str, value: str, line: int, col: int) -> Token:
-    """Create a token."""
-    return Token(kind, value, text, Pos(line, col))
-
-
-def tokenise_inner(chars: List[str], line: int, col: int) -> List[Token]:
-    """Tokenise the input characters."""
-    if not chars:
-        return []
-
-    c = chars[0]
-
-    # Whitespace
-    if c == ' ' or c == '\t' or c == '\r':
-        return tokenise_inner(chars[1:], line, col + 1)
-
-    # Newline
-    if c == '\n':
-        return [mk_token(TokenKind.NEWLINE, '\n', '', line, col)] + tokenise_inner(chars[1:], line + 1, 1)
-
-    # Comments
-    if len(chars) >= 2 and chars[0] == '/' and chars[1] == '/':
-        skipped, rest = take_while(chars[2:], lambda ch: ch != '\n')
-        return tokenise_inner(rest, line, col + 2 + len(skipped))
-
-    # Multi-character operators
-    if len(chars) >= 2:
-        if chars[0] == '+' and chars[1] == '=':
-            return [mk_token(TokenKind.PLUS_EQ, '+=', '', line, col)] + tokenise_inner(chars[2:], line, col + 2)
-        if chars[0] == '-' and chars[1] == '=':
-            return [mk_token(TokenKind.MINUS_EQ, '-=', '', line, col)] + tokenise_inner(chars[2:], line, col + 2)
-        if chars[0] == '=' and chars[1] == '=':
-            return [mk_token(TokenKind.EQ_EQ, '==', '', line, col)] + tokenise_inner(chars[2:], line, col + 2)
-        if chars[0] == '<' and chars[1] == '=':
-            return [mk_token(TokenKind.LESS_EQ, '<=', '', line, col)] + tokenise_inner(chars[2:], line, col + 2)
-        if chars[0] == '>' and chars[1] == '=':
-            return [mk_token(TokenKind.GREATER_EQ, '>=', '', line, col)] + tokenise_inner(chars[2:], line, col + 2)
-        if chars[0] == '!' and chars[1] == '=':
-            return [mk_token(TokenKind.NOT_EQ, '!=', '', line, col)] + tokenise_inner(chars[2:], line, col + 2)
-
-    # Single-character operators
-    if c == '=':
-        return [mk_token(TokenKind.EQ, '=', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '+':
-        return [mk_token(TokenKind.PLUS, '+', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '-':
-        return [mk_token(TokenKind.MINUS, '-', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '*':
-        return [mk_token(TokenKind.STAR, '*', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '/':
-        return [mk_token(TokenKind.SLASH, '/', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '<':
-        return [mk_token(TokenKind.LESS, '<', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '>':
-        return [mk_token(TokenKind.GREATER, '>', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '!':
-        return [mk_token(TokenKind.NOT, '!', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-
-    # Braces and brackets
-    if c == '{':
-        return [mk_token(TokenKind.LBRACE, '{', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '}':
-        return [mk_token(TokenKind.RBRACE, '}', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '(':
-        return [mk_token(TokenKind.LPAREN, '(', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == ')':
-        return [mk_token(TokenKind.RPAREN, ')', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '[':
-        return [mk_token(TokenKind.LBRACKET, '[', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == ']':
-        return [mk_token(TokenKind.RBRACKET, ']', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-
-    # Punctuation
-    if c == ',':
-        return [mk_token(TokenKind.COMMA, ',', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == '.':
-        return [mk_token(TokenKind.DOT, '.', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-    if c == ':':
-        return [mk_token(TokenKind.COLON, ':', '', line, col)] + tokenise_inner(chars[1:], line, col + 1)
-
-    # Color literal: #[0-9a-fA-F]{6,8}
-    if c == '#':
-        hex_digits, rest = take_while(chars[1:], is_hex)
-        if len(hex_digits) == 6:
-            text = '#' + hex_digits
-            return [mk_token(TokenKind.COLOR, text, text, line, col)] + tokenise_inner(rest, line, col + 7)
-        elif len(hex_digits) == 8:
-            text = '#' + hex_digits
-            return [mk_token(TokenKind.COLOR, text, text, line, col)] + tokenise_inner(rest, line, col + 9)
-        else:
-            raise Exception(f"Tokenization error: Invalid color literal at {Pos(line, col)}")
-
-    # String literal
-    if c == '"':
-        s, rest = take_while(chars[1:], lambda ch: ch != '"')
-        if rest and rest[0] == '"':
-            text = '"' + s + '"'
-            return [mk_token(TokenKind.STRING, text, s, line, col)] + tokenise_inner(rest[1:], line, col + len(text))
-        else:
-            raise Exception(f"Tokenization error: Unterminated string at {Pos(line, col)}")
-
-    # Identifiers and keywords
-    if is_alpha(c):
-        word_rest, rest = take_while(chars[1:], is_alphanum)
-        word = c + word_rest
-        keywords = {
-            "let": TokenKind.LET,
-            "import": TokenKind.IMPORT,
-            "from": TokenKind.FROM,
-            "config": TokenKind.CONFIG,
-            "loop": TokenKind.LOOP,
-            "draw": TokenKind.DRAW,
-            "if": TokenKind.IF,
-            "else": TokenKind.ELSE,
-            "for": TokenKind.FOR,
-            "in": TokenKind.IN,
-            "on": TokenKind.ON,
-            "every": TokenKind.EVERY,
-            "fn": TokenKind.FN,
-            "return": TokenKind.RETURN,
-            "true": TokenKind.BOOL,
-            "false": TokenKind.BOOL,
-            "and": TokenKind.AND,
-            "or": TokenKind.OR,
-            "not": TokenKind.NOT,
-        }
-        if word in keywords:
-            kind = keywords[word]
-            value = word if kind == TokenKind.BOOL else ''
-            return [mk_token(kind, word, value, line, col)] + tokenise_inner(rest, line, col + len(word))
-        else:
-            return [mk_token(TokenKind.IDENT, word, '', line, col)] + tokenise_inner(rest, line, col + len(word))
-
-    # Number literals / time literals
-    if is_digit(c):
-        int_part, rest = take_while(chars[1:], is_digit)
-        num = c + int_part
-
-        if rest and rest[0] == '.' and len(rest) >= 2 and is_digit(rest[1]):
-            d = rest[1]
-            frac_rest, rest2 = take_while(rest[2:], is_digit)
-            num = num + '.' + d + frac_rest
-
-            if len(rest2) >= 2 and rest2[0] == 'm' and rest2[1] == 's':
-                t = num + 'ms'
-                return [mk_token(TokenKind.TIME, t, t, line, col)] + tokenise_inner(rest2[2:], line, col + len(t))
-            elif len(rest2) >= 1 and rest2[0] == 's':
-                t = num + 's'
-                return [mk_token(TokenKind.TIME, t, t, line, col)] + tokenise_inner(rest2[1:], line, col + len(t))
-            else:
-                return [mk_token(TokenKind.NUMBER, num, num, line, col)] + tokenise_inner(rest2, line, col + len(num))
-
-        if len(rest) >= 2 and rest[0] == 'm' and rest[1] == 's':
-            t = num + 'ms'
-            return [mk_token(TokenKind.TIME, t, t, line, col)] + tokenise_inner(rest[2:], line, col + len(t))
-        elif len(rest) >= 1 and rest[0] == 's':
-            t = num + 's'
-            return [mk_token(TokenKind.TIME, t, t, line, col)] + tokenise_inner(rest[1:], line, col + len(t))
-        else:
-            return [mk_token(TokenKind.NUMBER, num, num, line, col)] + tokenise_inner(rest, line, col + len(num))
-
-    raise Exception(f"Tokenization error: Unexpected character '{c}' at {Pos(line, col)}")
-
-
-def tokenise(chars: List[str]) -> List[Token]:
-    """Tokenise the input."""
-    return tokenise_inner(chars, 1, 1)
+    return f"{t.kind.name}({t.text!r}) [{t.pos}]"

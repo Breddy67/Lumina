@@ -1,0 +1,3 @@
+// expect: undefined variable 'q'
+fn f(q) { return q }
+print(q)
